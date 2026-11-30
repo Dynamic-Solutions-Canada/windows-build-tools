@@ -19,7 +19,7 @@ services:
       # zone; without both, a UTC container and the image's default Pacific guest boot 8 hours ahead.
       TZ: "America/Toronto"
       # The home server shares its memory with its own services, and WSL (the fallback) with
-      # Paseo and its agents. 4G guest under a 5G hard container cap; raise both together
+      # its agents. 4G guest under a 5G hard container cap; raise both together
       # only when both hosts have room. vm/remote.sh checks the server's free memory first.
       RAM_SIZE: "4G"
       CPU_CORES: "4"
