@@ -5,17 +5,18 @@
 #   vm/remote.sh up [win11|win10]       # checks, start the VM on the server, open the tunnel
 #   vm/remote.sh down [win11|win10]     # shut the guest down cleanly, close the tunnel
 #   vm/remote.sh tunnel [win11|win10]   # open the tunnel only (the VM is already running)
-#   vm/remote.sh status [win11|win10]   # where it runs, the server's free memory and disk, the tunnel
+#   vm/remote.sh status [win11|win10]   # where it runs, free memory and storage disk, the tunnel
 # win11 (the windows-dev build VM) is the default. The VM is started on demand and stopped after use.
 #
 # The server shares its memory and disk with its own services, so `up` refuses when another Windows
-# VM runs there, when starting this one would leave less than 1.5 GB of memory available, when its
-# root disk is nearly full, or when the VM's disk has not been copied there (an empty storage folder
-# would make the image download and install a fresh Windows). Ports stay on the server's loopback.
-# While the VM runs, vm/disk-watchdog.sh runs beside it on the server and shuts the guest down cleanly
-# if the server's root disk falls below 5 GB free (warning below 8 GB in its log), since the guest's
-# sparse disk grows into the same space as the server's services. The tunnel closes by itself when
-# the container stops, whoever stopped it.
+# VM runs there, when starting this one would leave less than 1.5 GB of memory available, when the
+# disk holding the VM's storage is nearly full, or when the VM's disk has not been copied there (an
+# empty storage folder would make the image download and install a fresh Windows). Ports stay on the
+# server's loopback. The guests' disk images live on the server's data HDD (/mnt/hdd1), not its root
+# SSD, which is nearly full; the OEM scripts and watchdog files stay in /servers/<name>. While the VM
+# runs, vm/disk-watchdog.sh runs beside it on the server and shuts the guest down cleanly if the
+# storage disk falls below 5 GB free (warning below 8 GB in its log), since the guest's sparse disk
+# grows into that space. The tunnel closes by itself when the container stops, whoever stopped it.
 #
 # Settings: WINDOWS_VM_SSH_HOST (default home) is the SSH alias of the server, and
 # WINDOWS_VM_DOCKER_HOST (default ssh://home) its Docker endpoint. The compose files are the same
@@ -29,17 +30,18 @@ DOCKER_ENDPOINT="${WINDOWS_VM_DOCKER_HOST:-ssh://home}"
 TUNNEL_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/windows-build-tools"
 # Memory the server must keep available for its own services while a VM runs, in MB.
 SERVER_RESERVE_MB=1536
-# Free space the server's root disk must have before a start, in GB. The guest's disk image is
-# sparse and grows into free space as Windows writes, so a start on a nearly full disk risks every
-# service on the server.
+# Free space the disk holding the VM's storage must have before a start, in GB. The guest's disk
+# image is sparse and grows into free space as Windows writes, so a start on a nearly full disk would
+# soon have the disk watchdog stop it, and risks anything else stored on that disk.
 SERVER_MIN_DISK_GB=8
 # Containers that are Windows VMs; only one of them may run on the server at a time.
 WINDOWS_VMS=(windows-dev windows10-test)
 
 # Set the settings for one VM: its container, compose file, memory cap (the compose mem_limit, in
-# MB), folder on the server, and tunnel forwards as "local port:server port". The server's own xrdp
-# holds port 3389 on every interface, so RDP is published there on a different loopback port and the
-# tunnel maps it back to the local port the fallback uses.
+# MB), folder on the server (OEM scripts, watchdog script, pid and log), storage folder on the
+# server (the guest's disk image, on the data HDD), and tunnel forwards as "local port:server port".
+# The server's own xrdp holds port 3389 on every interface, so RDP is published there on a different
+# loopback port and the tunnel maps it back to the local port the fallback uses.
 use_vm() {
     case "${1:-win11}" in
         win11)
@@ -62,6 +64,7 @@ use_vm() {
             ;;
     esac
     SERVER_DIR="/servers/$NAME"
+    SERVER_STORAGE="/mnt/hdd1/vms/$NAME/storage"
     WATCHDOG_PID="$SERVER_DIR/watchdog.pid"
     WATCHDOG_LOG="$SERVER_DIR/watchdog.log"
     TUNNEL_SOCKET="$TUNNEL_DIR/tunnel-$NAME.sock"
@@ -76,7 +79,7 @@ server_docker() {
 # server uses. The env_file (guest password) is read here, on WSL, so the secret never sits on the
 # server's disk.
 server_compose() {
-    WINDOWS_VM_STORAGE="$SERVER_DIR/storage" \
+    WINDOWS_VM_STORAGE="$SERVER_STORAGE" \
         WINDOWS_VM_OEM="$SERVER_DIR/oem" \
         WINDOWS_VM_RDP_PORT="$RDP_SERVER_PORT" \
         server_docker compose -f "$COMPOSE" "$@"
@@ -114,8 +117,9 @@ check_can_start() {
         exit 1
     fi
 
-    if ! ssh "$SSH_HOST" "test -s $SERVER_DIR/storage/data.img"; then
-        echo "remote.sh: $SERVER_DIR/storage/data.img is missing on $SSH_HOST; copy the VM's disk there first (see the README)" >&2
+    # This also refuses when the HDD is not mounted, so the guest never starts on the root SSD.
+    if ! ssh "$SSH_HOST" "test -s $SERVER_STORAGE/data.img"; then
+        echo "remote.sh: $SERVER_STORAGE/data.img is missing on $SSH_HOST; copy the VM's disk there first (see the README)" >&2
         exit 1
     fi
 
@@ -126,9 +130,9 @@ check_can_start() {
         exit 1
     fi
 
-    free_gb=$(ssh "$SSH_HOST" df -BG --output=avail / | tail -1 | tr -dc '0-9')
+    free_gb=$(ssh "$SSH_HOST" df -BG --output=avail "$SERVER_STORAGE" | tail -1 | tr -dc '0-9')
     if (( free_gb < SERVER_MIN_DISK_GB )); then
-        echo "remote.sh: $SSH_HOST has $free_gb GB free on /; $NAME needs at least $SERVER_MIN_DISK_GB GB to grow into" >&2
+        echo "remote.sh: $SSH_HOST has $free_gb GB free on the disk holding $SERVER_STORAGE; $NAME needs at least $SERVER_MIN_DISK_GB GB to grow into" >&2
         exit 1
     fi
 }
@@ -181,7 +185,7 @@ start_watchdog() {
     ssh "$SSH_HOST" "if $(watchdog_alive_test); then
             echo 'remote.sh: disk watchdog already running'
         else
-            setsid nohup bash $SERVER_DIR/disk-watchdog.sh $NAME >> $WATCHDOG_LOG 2>&1 < /dev/null &
+            setsid nohup bash $SERVER_DIR/disk-watchdog.sh $NAME $SERVER_STORAGE >> $WATCHDOG_LOG 2>&1 < /dev/null &
             echo \$! > $WATCHDOG_PID
             echo 'remote.sh: disk watchdog started (log: $WATCHDOG_LOG)'
         fi"
@@ -254,7 +258,7 @@ cmd_status() {
         echo "disk watchdog: not running"
     fi
     ssh "$SSH_HOST" "tail -n 3 $WATCHDOG_LOG 2>/dev/null | sed 's/^/  watchdog log: /'"
-    ssh "$SSH_HOST" "free -m | awk '/^Mem:/ { print \"server memory available: \" \$7 \" MB\" }'; df -h --output=avail / | tail -1 | sed 's/^ */server disk free on \\/: /'"
+    ssh "$SSH_HOST" "free -m | awk '/^Mem:/ { print \"server memory available: \" \$7 \" MB\" }'; df -h --output=avail $SERVER_STORAGE | tail -1 | sed 's|^ *|server disk free for $SERVER_STORAGE: |'"
 }
 
 main() {
