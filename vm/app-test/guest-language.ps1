@@ -11,8 +11,8 @@ Sets, for the signed-in user, together:
 `-Language en-US` restores the guest's usual settings. The language's pack must be installed first
 (Install-Language, see the README); the script refuses a language that is not.
 
-Windows applies the display language at the next sign-in, so cold-cycle the guest after this (on the
-home server, vm/remote.sh down then up: about 80 s to the new desktop). Run it over SSH (app_test_ps,
+Windows applies the display language at the next sign-in, so restart the guest after this
+(app_test_restart: about a minute to the new desktop). Run it over SSH (app_test_ps,
 or app_test_language on the host, which does both); it changes per-user settings, and SSH signs in as
 the same user as the desktop session. Leaves the system locale, the welcome screen and the time zone
 alone.

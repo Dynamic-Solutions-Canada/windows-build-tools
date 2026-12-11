@@ -1,163 +1,124 @@
 #!/usr/bin/env bash
-# Run a Windows test VM on the home server instead of in WSL, and reach it from WSL through an SSH
-# tunnel on the same loopback ports the local VM used, so `ssh windows-dev`, the build bridge and
-# vm/app-test keep working unchanged. From the repo root:
-#   vm/remote.sh up [win11|win10]       # checks, start the VM on the server, open the tunnel
-#   vm/remote.sh down [win11|win10]     # shut the guest down cleanly, close the tunnel
-#   vm/remote.sh tunnel [win11|win10]   # open the tunnel only (the VM is already running)
-#   vm/remote.sh status [win11|win10]   # where it runs, free memory and storage disk, the tunnel
-# win11 (the windows-dev build VM) is the default. The VM is started on demand and stopped after use.
+# Run a Windows test VM on the Proxmox server and reach it from WSL through an SSH tunnel on fixed
+# loopback ports, so `ssh win11`, the build bridge and vm/app-test always find it at the same
+# address. From the repo root:
+#   vm/remote.sh up [win11|win10]         # checks, start the VM, open the tunnel
+#   vm/remote.sh down [win11|win10]       # shut the guest down cleanly, close the tunnel
+#   vm/remote.sh tunnel [win11|win10]     # open the tunnel only (the VM is already running)
+#   vm/remote.sh status [win11|win10]     # VM state, the server's free memory and disk, the tunnel
+#   vm/remote.sh session-start [win11|win10]   # throwaway session: snapshot the stopped VM, then up
+#   vm/remote.sh session-end [win11|win10]     # down, then roll the disk and settings back
+#   vm/remote.sh running [win11|win10]    # exit 0 when the VM runs
+#   vm/remote.sh screendump [win11|win10] <local.ppm>   # whole screen through the QEMU monitor
+# win11 (win11, the build and Store-capture VM) is the default.
 #
-# The server shares its memory and disk with its own services, so `up` refuses when another Windows
-# VM runs there, when starting this one would leave less than 1.5 GB of memory available, when the
-# disk holding the VM's storage is nearly full, or when the VM's disk has not been copied there (an
-# empty storage folder would make the image download and install a fresh Windows). Ports stay on the
-# server's loopback. The guests' disk images live on the server's data HDD (/mnt/hdd1), not its root
-# SSD, which is nearly full; the OEM scripts and watchdog files stay in /servers/<name>. While the VM
-# runs, vm/disk-watchdog.sh runs beside it on the server and shuts the guest down cleanly if the
-# storage disk falls below 5 GB free (warning below 8 GB in its log), since the guest's sparse disk
-# grows into that space. The tunnel closes by itself when the container stops, whoever stopped it.
+# The guests are ordinary Proxmox VMs (qm), on the server's private NAT bridge (vmbr1) with fixed
+# addresses and no public ports: only this tunnel, through the server's own SSH, reaches them. They
+# start only on demand and are excluded from the server's nightly backup. (Until December 11, 2026
+# they ran as dockurr/windows containers on the home server; these VMs were made from those disks.)
 #
-# Settings: WINDOWS_VM_SSH_HOST (default home) is the SSH alias of the server, and
-# WINDOWS_VM_DOCKER_HOST (default ssh://home) its Docker endpoint. The compose files are the same
-# ones the local fallback uses; this script only points their storage, OEM folder and RDP port at
-# the server through WINDOWS_VM_STORAGE, WINDOWS_VM_OEM and WINDOWS_VM_RDP_PORT.
+# A throwaway session replaces QEMU's -snapshot: session-start takes a Proxmox snapshot of the stopped
+# VM, and session-end shuts it down and rolls back to it, settings included, so whatever the session
+# wrote is gone. It survives guest restarts, so a session can switch display languages
+# (vm/app-test/capture-locales.sh does).
+#
+# Settings: WINDOWS_VM_PROXMOX_SSH_HOST (default proxmox) is the SSH alias of the Proxmox server, which
+# must log in as root (qm needs it).
 set -euo pipefail
 
 VM_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-SSH_HOST="${WINDOWS_VM_SSH_HOST:-home}"
-DOCKER_ENDPOINT="${WINDOWS_VM_DOCKER_HOST:-ssh://home}"
+SSH_HOST="${WINDOWS_VM_PROXMOX_SSH_HOST:-proxmox}"
 TUNNEL_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/windows-build-tools"
-# Memory the server must keep available for its own services while a VM runs, in MB.
-SERVER_RESERVE_MB=1536
-# Free space the disk holding the VM's storage must have before a start, in GB. The guest's disk
-# image is sparse and grows into free space as Windows writes, so a start on a nearly full disk would
-# soon have the disk watchdog stop it, and risks anything else stored on that disk.
-SERVER_MIN_DISK_GB=8
-# Containers that are Windows VMs; only one of them may run on the server at a time.
-WINDOWS_VMS=(windows-dev windows10-test)
+# Memory the server keeps available for its other guests while a test VM runs, in MB.
+SERVER_RESERVE_MB=4096
+# Free space the image storage must keep before a start, in GB: the guests' qcow2 disks grow as
+# Windows writes, and a throwaway session's snapshot keeps the old blocks until session-end.
+SERVER_MIN_DISK_GB=40
+SERVER_STORAGE_PATH=/var/lib/vz
+SESSION_SNAPSHOT=apptest-session
 
-# Set the settings for one VM: its container, compose file, memory cap (the compose mem_limit, in
-# MB), folder on the server (OEM scripts, watchdog script, pid and log), storage folder on the
-# server (the guest's disk image, on the data HDD), and tunnel forwards as "local port:server port".
-# The server's own xrdp holds port 3389 on every interface, so RDP is published there on a different
-# loopback port and the tunnel maps it back to the local port the fallback uses.
+# Set the settings for one VM: its name (which the build lock, known_hosts files and app-test use),
+# Proxmox VMID, address on the private bridge, and tunnel forwards as "local port:guest port".
 use_vm() {
     case "${1:-win11}" in
         win11)
-            NAME=windows-dev
-            COMPOSE="$VM_DIR/compose.yml"
-            CAP_MB=5120
-            RDP_SERVER_PORT=13389
-            FORWARDS=(2229:2229 3389:13389 8006:8006)
+            NAME=win11
+            VMID=110
+            GUEST_IP=10.77.0.110
+            FORWARDS=(2229:22 3389:3389)
             ;;
         win10)
-            NAME=windows10-test
-            COMPOSE="$VM_DIR/compose.win10.yml"
-            CAP_MB=3584
-            RDP_SERVER_PORT=13390
-            FORWARDS=(2230:2230 3390:13390 8007:8007)
+            NAME=win10
+            VMID=111
+            GUEST_IP=10.77.0.111
+            FORWARDS=(2230:22 3390:3389)
             ;;
         *)
             echo "remote.sh: unknown VM '$1' (win11 or win10)" >&2
             exit 2
             ;;
     esac
-    SERVER_DIR="/servers/$NAME"
-    SERVER_STORAGE="/mnt/hdd1/vms/$NAME/storage"
-    WATCHDOG_PID="$SERVER_DIR/watchdog.pid"
-    WATCHDOG_LOG="$SERVER_DIR/watchdog.log"
     TUNNEL_SOCKET="$TUNNEL_DIR/tunnel-$NAME.sock"
 }
 
-# Run docker against the server's Docker daemon.
-server_docker() {
-    DOCKER_HOST="$DOCKER_ENDPOINT" docker "$@"
+# Run a command on the Proxmox server.
+server() {
+    ssh -o BatchMode=yes "$SSH_HOST" "$@"
 }
 
-# Run this VM's compose file against the server, with the storage, OEM folder and RDP port the
-# server uses. The env_file (guest password) is read here, on WSL, so the secret never sits on the
-# server's disk.
-server_compose() {
-    WINDOWS_VM_STORAGE="$SERVER_STORAGE" \
-        WINDOWS_VM_OEM="$SERVER_DIR/oem" \
-        WINDOWS_VM_RDP_PORT="$RDP_SERVER_PORT" \
-        server_docker compose -f "$COMPOSE" "$@"
-}
-
-# Print "true" when the named container runs on the server, or nothing.
-server_running() {
-    server_docker inspect -f '{{.State.Running}}' "$1" 2>/dev/null || true
-}
-
-# Print "true" when the named container runs in this machine's own Docker, or nothing.
-local_running() {
-    docker inspect -f '{{.State.Running}}' "$1" 2>/dev/null || true
+# Print the VM's state as qm reports it (running, stopped), or nothing when the server does not answer.
+vm_state() {
+    server "qm status $VMID" 2>/dev/null | awk '{ print $2 }' || true
 }
 
 tunnel_open() {
     ssh -S "$TUNNEL_SOCKET" -O check "$SSH_HOST" >/dev/null 2>&1
 }
 
-# Refuse to start when the server cannot take the VM: another Windows VM running there, the local
-# fallback holding the same ports, too little memory or disk, or no copied disk image.
+# Refuse to start when the server cannot take the VM: a stale tunnel holding this VM's local ports,
+# too little memory or disk.
 check_can_start() {
-    local vm available free_gb
+    local memory_mb available free_gb
 
-    for vm in "${WINDOWS_VMS[@]}"; do
-        if [[ "$vm" != "$NAME" && "$(server_running "$vm")" == true ]]; then
-            echo "remote.sh: $vm is running on $SSH_HOST; only one Windows VM runs there at a time" >&2
-            exit 1
-        fi
-    done
-
-    if [[ "$(local_running "$NAME")" == true ]]; then
-        echo "remote.sh: the local $NAME container is running and holds the tunnel's ports; stop it first:" >&2
-        echo "  docker compose -f $COMPOSE stop" >&2
+    if tunnel_open; then
+        echo "remote.sh: a tunnel for $NAME is already open while the VM is stopped; run vm/remote.sh down first" >&2
         exit 1
     fi
 
-    # This also refuses when the HDD is not mounted, so the guest never starts on the root SSD.
-    if ! ssh "$SSH_HOST" "test -s $SERVER_STORAGE/data.img"; then
-        echo "remote.sh: $SERVER_STORAGE/data.img is missing on $SSH_HOST; copy the VM's disk there first (see the README)" >&2
+    memory_mb=$(server "qm config $VMID" | awk '/^memory:/ { print $2 }')
+    available=$(server free -m | awk '/^Mem:/ { print $7 }')
+    if (( available - memory_mb < SERVER_RESERVE_MB )); then
+        echo "remote.sh: $SSH_HOST has $available MB available; $NAME needs $memory_mb MB and the server keeps $SERVER_RESERVE_MB MB for its other guests" >&2
         exit 1
     fi
 
-    # "available" from free -m: what the server can give without swapping.
-    available=$(ssh "$SSH_HOST" free -m | awk '/^Mem:/ { print $7 }')
-    if (( available - CAP_MB < SERVER_RESERVE_MB )); then
-        echo "remote.sh: $SSH_HOST has $available MB available; $NAME needs $CAP_MB MB and the server keeps $SERVER_RESERVE_MB MB. Wait and retry." >&2
-        exit 1
-    fi
-
-    free_gb=$(ssh "$SSH_HOST" df -BG --output=avail "$SERVER_STORAGE" | tail -1 | tr -dc '0-9')
+    free_gb=$(server df -BG --output=avail "$SERVER_STORAGE_PATH" | tail -1 | tr -dc '0-9')
     if (( free_gb < SERVER_MIN_DISK_GB )); then
-        echo "remote.sh: $SSH_HOST has $free_gb GB free on the disk holding $SERVER_STORAGE; $NAME needs at least $SERVER_MIN_DISK_GB GB to grow into" >&2
+        echo "remote.sh: $SSH_HOST has $free_gb GB free in $SERVER_STORAGE_PATH; $NAME needs at least $SERVER_MIN_DISK_GB GB" >&2
         exit 1
     fi
 }
 
-# Open the SSH tunnel in the background, once; a tunnel that is already open is reused. Fails when a
-# local port is taken (ExitOnForwardFailure), for example by the local fallback VM. The session runs a
-# loop on the server that ends when the container stops, so the tunnel closes with the VM even when
-# the disk watchdog or another session stopped it.
+# Open the SSH tunnel in the background, once; a tunnel that is already open is reused. The session
+# runs a loop on the server that ends when the VM stops, so the tunnel closes with it, whoever
+# stopped it. An open tunnel is how the build bridge and app-test tell that the VM is up.
 open_tunnel() {
     local forward args=()
 
+    mkdir -p "$TUNNEL_DIR"
     if tunnel_open; then
         echo "remote.sh: tunnel for $NAME already open"
         return 0
     fi
-    mkdir -p "$TUNNEL_DIR"
     for forward in "${FORWARDS[@]}"; do
-        args+=(-L "127.0.0.1:${forward%%:*}:127.0.0.1:${forward#*:}")
+        args+=(-L "127.0.0.1:${forward%%:*}:$GUEST_IP:${forward#*:}")
     done
     # The backgrounded ssh must not keep this script's output open (a caller piping it would wait for
     # the tunnel to close), so its output goes to a log, shown when it fails to start.
     if ! ssh -f -n -M -S "$TUNNEL_SOCKET" \
         -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=3 \
         "${args[@]}" "$SSH_HOST" \
-        "while [ \"\$(docker inspect -f '{{.State.Running}}' $NAME 2>/dev/null)\" = true ]; do sleep 20; done" \
+        "while qm status $VMID | grep -q running; do sleep 20; done" \
         >"$TUNNEL_DIR/tunnel-$NAME.log" 2>&1; then
         cat "$TUNNEL_DIR/tunnel-$NAME.log" >&2
         echo "remote.sh: could not open the tunnel for $NAME" >&2
@@ -173,92 +134,95 @@ close_tunnel() {
     fi
 }
 
-# Print the server-side test that succeeds when the watchdog in WATCHDOG_PID is alive. Checking its
-# command line, not just the pid, keeps a reused pid from counting as the watchdog.
-watchdog_alive_test() {
-    echo "[ -f $WATCHDOG_PID ] && grep -q disk-watchdog /proc/\$(cat $WATCHDOG_PID)/cmdline 2>/dev/null"
-}
-
-# Start the disk watchdog on the server, detached from this SSH session, unless one is already
-# watching this VM. It logs to WATCHDOG_LOG and exits by itself when the container stops.
-start_watchdog() {
-    ssh "$SSH_HOST" "if $(watchdog_alive_test); then
-            echo 'remote.sh: disk watchdog already running'
-        else
-            setsid nohup bash $SERVER_DIR/disk-watchdog.sh $NAME $SERVER_STORAGE >> $WATCHDOG_LOG 2>&1 < /dev/null &
-            echo \$! > $WATCHDOG_PID
-            echo 'remote.sh: disk watchdog started (log: $WATCHDOG_LOG)'
-        fi"
-}
-
-stop_watchdog() {
-    ssh "$SSH_HOST" "if $(watchdog_alive_test); then kill \$(cat $WATCHDOG_PID) && echo 'remote.sh: disk watchdog stopped'; fi; rm -f $WATCHDOG_PID"
-}
-
-# Copy the files the server needs from this checkout: the OEM scripts and SSH key list, which are
-# bind-mounted into the container, and the disk watchdog.
-sync_server_files() {
-    ssh "$SSH_HOST" "mkdir -p $SERVER_DIR/oem"
-    rsync -a --delete "$VM_DIR/oem/" "$SSH_HOST:$SERVER_DIR/oem/"
-    rsync -a "$VM_DIR/disk-watchdog.sh" "$SSH_HOST:$SERVER_DIR/disk-watchdog.sh"
-}
-
 cmd_up() {
-    # Another session may have started it already; its own memory would fail the checks below.
-    if [[ "$(server_running "$NAME")" == true ]]; then
-        echo "remote.sh: $NAME is already running on $SSH_HOST"
-        start_watchdog
+    if [[ "$(vm_state)" == running ]]; then
+        echo "remote.sh: $NAME (VM $VMID) is already running on $SSH_HOST"
         open_tunnel
         return 0
     fi
-
     check_can_start
-    sync_server_files
-    # A watchdog from the last run may still be sleeping before it notices that run's stop; replace
-    # it, or it could exit after counting as this run's watchdog.
-    stop_watchdog
-    server_compose up -d
-    start_watchdog
+    server "qm start $VMID"
     open_tunnel
-    echo "remote.sh: $NAME is starting on $SSH_HOST; Windows takes a few minutes to answer over SSH"
+    echo "remote.sh: $NAME is starting on $SSH_HOST; Windows takes a minute or two to answer over SSH"
 }
 
+# Shut Windows down cleanly, giving it two minutes, then close the
+# tunnel. A guest that has not stopped by then is stopped hard, so the next start never finds it
+# half-running.
 cmd_down() {
-    # stop, not down: the container keeps its settings for the next start. The compose file gives
-    # Windows two minutes to shut down cleanly.
-    if [[ "$(server_running "$NAME")" == true ]]; then
-        server_compose stop
+    if [[ "$(vm_state)" == running ]]; then
+        server "qm shutdown $VMID --timeout 120 --forceStop 1"
     else
-        echo "remote.sh: $NAME is not running on $SSH_HOST"
+        echo "remote.sh: $NAME (VM $VMID) is not running on $SSH_HOST"
     fi
-    stop_watchdog
     close_tunnel
 }
 
-# Print "running" or "not running" for a container state from server_running or local_running.
-describe_state() {
-    if [[ "$1" == true ]]; then
-        echo running
-    else
-        echo "not running"
+# Begin a throwaway session: the VM must be stopped, so the snapshot holds a cleanly shut-down disk.
+cmd_session_start() {
+    if [[ "$(vm_state)" == running ]]; then
+        echo "remote.sh: stop $NAME first (vm/remote.sh down); a throwaway session starts from a stopped disk" >&2
+        exit 1
     fi
+    if server "qm listsnapshot $VMID" | grep -q " $SESSION_SNAPSHOT "; then
+        echo "remote.sh: $NAME already has the $SESSION_SNAPSHOT snapshot from an unfinished session; run session-end first" >&2
+        exit 1
+    fi
+    check_can_start
+    server "qm snapshot $VMID $SESSION_SNAPSHOT --description 'vm/remote.sh throwaway session, $(date -u +%FT%TZ)'"
+    echo "remote.sh: snapshot $SESSION_SNAPSHOT taken; session-end rolls $NAME back to it"
+    apply_session_hardware
+    cmd_up
+}
+
+# Give the session its own hardware: the snapshot
+# holds the VM's settings too, so session-end's rollback puts them back. WINDOWS_VM_SESSION_VGA
+# replaces the display adapter (none, to add one through the arguments), and WINDOWS_VM_SESSION_ARGS
+# adds raw QEMU arguments, quoted as a shell would split them, for example a 3840 x 2160 virtio-vga
+# display and a sound card for Store screenshots.
+apply_session_hardware() {
+    local settings=()
+    if [[ -n "${WINDOWS_VM_SESSION_VGA:-}" ]]; then
+        settings+=(--vga "$WINDOWS_VM_SESSION_VGA")
+    fi
+    if [[ -n "${WINDOWS_VM_SESSION_ARGS:-}" ]]; then
+        settings+=(--args "$WINDOWS_VM_SESSION_ARGS")
+    fi
+    (( ${#settings[@]} )) || return 0
+    server "qm set $VMID $(printf '%q ' "${settings[@]}")" >/dev/null
+    echo "remote.sh: session hardware set (${settings[*]})"
+}
+
+# End a throwaway session: stop the VM, roll its disk back to the session's snapshot and remove it.
+cmd_session_end() {
+    cmd_down
+    if ! server "qm listsnapshot $VMID" | grep -q " $SESSION_SNAPSHOT "; then
+        echo "remote.sh: $NAME has no $SESSION_SNAPSHOT snapshot; nothing to roll back" >&2
+        exit 1
+    fi
+    server "qm rollback $VMID $SESSION_SNAPSHOT && qm delsnapshot $VMID $SESSION_SNAPSHOT"
+    echo "remote.sh: $NAME rolled back; the session's changes are gone"
 }
 
 cmd_status() {
-    echo "$NAME on $SSH_HOST: $(describe_state "$(server_running "$NAME")")"
-    echo "$NAME in local Docker (fallback): $(describe_state "$(local_running "$NAME")")"
+    echo "$NAME on $SSH_HOST (VM $VMID): $(vm_state)"
     if tunnel_open; then
         echo "tunnel: open"
     else
         echo "tunnel: closed"
     fi
-    if ssh "$SSH_HOST" "$(watchdog_alive_test)"; then
-        echo "disk watchdog: running"
-    else
-        echo "disk watchdog: not running"
+    if server "qm listsnapshot $VMID" | grep -q " $SESSION_SNAPSHOT "; then
+        echo "throwaway session: open (session-end rolls it back)"
     fi
-    ssh "$SSH_HOST" "tail -n 3 $WATCHDOG_LOG 2>/dev/null | sed 's/^/  watchdog log: /'"
-    ssh "$SSH_HOST" "free -m | awk '/^Mem:/ { print \"server memory available: \" \$7 \" MB\" }'; df -h --output=avail $SERVER_STORAGE | tail -1 | sed 's|^ *|server disk free for $SERVER_STORAGE: |'"
+    server "free -m | awk '/^Mem:/ { print \"server memory available: \" \$7 \" MB\" }'; df -h --output=avail $SERVER_STORAGE_PATH | tail -1 | sed 's|^ *|server disk free for $SERVER_STORAGE_PATH: |'"
+}
+
+# Save the guest's whole screen as a PPM on this machine, through the QEMU monitor.
+cmd_screendump() {
+    local out="$1" remote="/tmp/apptest-screendump-$VMID.ppm"
+    server "rm -f $remote; qm monitor $VMID <<< 'screendump $remote' >/dev/null 2>&1; for i in \$(seq 1 20); do s=\$(stat -c %s $remote 2>/dev/null || echo 0); [ \"\$s\" -gt 0 ] && [ \"\$s\" = \"\${p:-}\" ] && break; p=\$s; sleep 0.5; done"
+    scp -q "$SSH_HOST:$remote" "$out"
+    server "rm -f $remote"
 }
 
 main() {
@@ -270,8 +234,13 @@ main() {
         down) cmd_down ;;
         tunnel) open_tunnel ;;
         status) cmd_status ;;
+        session-start) cmd_session_start ;;
+        session-end) cmd_session_end ;;
+        running) [[ "$(vm_state)" == running ]] ;;
+        screendump) cmd_screendump "${3:?screendump needs an output path}" ;;
         *)
-            echo "usage: vm/remote.sh up|down|tunnel|status [win11|win10]" >&2
+            echo "usage: vm/remote.sh up|down|tunnel|status|session-start|session-end|running [win11|win10]" >&2
+            echo "       vm/remote.sh screendump win11|win10 <out.ppm>" >&2
             exit 2
             ;;
     esac

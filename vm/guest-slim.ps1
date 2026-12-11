@@ -1,16 +1,16 @@
-# Shrinks a test VM's Windows install (windows-dev or windows10-test) so its sparse disk image on
-# the host stays small. Run elevated over SSH, with nothing else using the guest (on windows-dev, hold
+# Shrinks a test VM's Windows install (win11 or win10) so its sparse disk image on
+# the host stays small. Run elevated over SSH, with nothing else using the guest (on win11, hold
 # app_test_lock), in three steps:
-#   scp vm/guest-slim.ps1 windows-dev:C:/OEM/guest-slim.ps1
-#   ssh windows-dev powershell -NoProfile -ExecutionPolicy Bypass -File C:\OEM\guest-slim.ps1 -Step Clean
-#   ssh windows-dev powershell -NoProfile -ExecutionPolicy Bypass -File C:\OEM\guest-slim.ps1 -Step Deep
+#   scp vm/guest-slim.ps1 win11:C:/OEM/guest-slim.ps1
+#   ssh win11 powershell -NoProfile -ExecutionPolicy Bypass -File C:\OEM\guest-slim.ps1 -Step Clean
+#   ssh win11 powershell -NoProfile -ExecutionPolicy Bypass -File C:\OEM\guest-slim.ps1 -Step Deep
 #   (shut down from inside the guest, `shutdown /s /t 0`, wait for the container to exit, start it again)
-#   ssh windows-dev powershell -NoProfile -ExecutionPolicy Bypass -File C:\OEM\guest-slim.ps1 -Step Trim
+#   ssh win11 powershell -NoProfile -ExecutionPolicy Bypass -File C:\OEM\guest-slim.ps1 -Step Trim
 # Clean removes apps, OneDrive and caches and trims, so the host file shrinks before Deep's long
 # servicing (CompactOS and the component store cleanup) temporarily writes new blocks; check the host
 # file's size (du) after it. Deep can take most of an hour and logs to C:\OEM\guest-slim-deep.log;
 # run it with SSH keepalives (ssh -o ServerAliveInterval=30). After Deep, shut Windows down from
-# inside rather than with docker stop or vm/remote.sh down, whose two-minute limit can cut off a long
+# inside rather than with vm/remote.sh down, whose two-minute limit can cut off a long
 # servicing shutdown. Trim then hands back what the restart freed (the old page file, components
 # removed at boot).
 #
@@ -24,18 +24,19 @@
 # (guest-toolchain.ps1), MSIX installs (App Installer, Store and its purchase app), WebView2 and Edge,
 # the Windows App Runtime and other frameworks, Notepad, Calculator and Terminal (used in captures),
 # Paint, Clock and Clipchamp (Little Launcher's Store screenshots show their icons; restored on
-# windows-dev with winget from the Store on November 26, 2026, which grew its disk image by about
+# win11 with winget from the Store on November 26, 2026, which grew its disk image by about
 # 0.75 GB after a trim),
 # Snipping Tool (Repilot's "Screen snip" function opens it), Photos (Immich Drive's tests open photos
 # from File Explorer), media extensions, Widgets (Persistent's widget, Repilot's Win+W), and Xbox
 # Game Bar with the packages it needs (ChatMixr's widget, Repilot's Win+G, gamebar.ps1). It removes
 # consumer apps and OneDrive, caches, update leftovers and the component store's superseded versions.
 #
-# The host file shrinks only because the image passes TRIM through (dockurr/windows' DISK_DISCARD
-# default, "unmap"); the -Trim pass (Optimize-Volume -ReTrim) tells QEMU which blocks are free.
+# The host file (the VM's qcow2 disk) shrinks only because the disk passes TRIM through (discard=on in
+# the Proxmox VM); the -Trim pass (Optimize-Volume -ReTrim) tells QEMU which blocks are free. A Proxmox
+# snapshot keeps the blocks it holds, so trimming frees space only for writes made after it.
 param(
     # Fixed page file size in MB. 1.5 GB beside a 3 to 4 GB guest; the automatic page file had
-    # grown to 0.7 GB on windows-dev, so this leaves headroom for build peaks without a growing file.
+    # grown to 0.7 GB on win11, so this leaves headroom for build peaks without a growing file.
     [int]$PageFileMB = 1536,
     # Clean: apps, OneDrive, caches, then trim. Deep: settings, CompactOS, component store.
     # Trim: only trim the free space. Apps: only the app removal, for Windows 10, which refuses

@@ -40,7 +40,7 @@ def _describe_holder(handle):
 def acquire(target, repo, no_wait=False):
     """Take the exclusive build lock for one Windows build target and return its handle.
 
-    target: short name of the build host, such as "local" or "vm-windows-dev".
+    target: short name of the build host, such as "local" or "vm-win11".
     repo: repository being built, recorded so waiting runs can say who they wait for.
     no_wait: raise BuildLockBusy at once instead of waiting.
 

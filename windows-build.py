@@ -144,7 +144,7 @@ def parse_arguments():
     parser.add_argument('--dry-run', action='store_true', help='Validate installation without changing Windows')
     parser.add_argument('--no-launch', action='store_true', help='Install without starting the app')
     parser.add_argument('--vm', action='store_true',
-                        help='Build in the windows-dev VM even when this machine has host build tools '
+                        help='Build in the win11 VM even when this machine has host build tools '
                              '(WINDOWS_BUILD_VM does the same); --build-only and --no-sign only')
     parser.add_argument('--no-wait', action='store_true',
                         help='Fail at once instead of queueing behind another run on the same Windows host')
@@ -176,7 +176,7 @@ def delegate_container():
     host_repo = os.environ.get('WINDOWS_BUILD_REPO')
     host_tools = os.environ.get('WINDOWS_BUILD_HOST_TOOLS', '/development/windows-build-tools')
     if not host or not host_repo:
-        raise FileNotFoundError('Run from WSL with Windows PowerShell 7, set WINDOWS_BUILD_VM=windows-dev for the local VM, '
+        raise FileNotFoundError('Run from WSL with Windows PowerShell 7, set WINDOWS_BUILD_VM=win11 for the local VM, '
                                 'or configure WINDOWS_BUILD_HOST and WINDOWS_BUILD_REPO for a container')
     remote_args = ['wsl.exe', '-d', 'Ubuntu', '--exec', 'python3',
                    host_tools + '/windows-build.py', '--repo', host_repo]
@@ -253,7 +253,7 @@ def main():
     # defaults corrupt UTF-8 scripts and manifests even when source bytes match.
     powershell = shutil.which('pwsh.exe')
     if powershell is None:
-        # No host PowerShell 7: build in a running windows-dev VM, otherwise fall back to the
+        # No host PowerShell 7: build in a running win11 VM, otherwise fall back to the
         # container-to-host SSH delegation.
         if vm_transport.vm_host():
             return vm_transport.run(args, repo, config, snapshot_source, Path(__file__).parent)

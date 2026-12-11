@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Host helpers for exercising an installed app in a test VM (windows10-test or windows-dev) and
+# Host helpers for exercising an installed app in a test VM (win10 or win11) and
 # capturing it, without touching the Windows host's own desktop. Source this file, then:
 #   app_test_use win10        # or: app_test_use win11 (the build VM; app_test_lock first, app_test_unlock after)
 #   app_test_put local.ps1    # copy into C:\apptest\ in the guest (claims C:\apptest for this repo)
@@ -9,9 +9,9 @@
 #   app_test_ui C:\\apptest\\drive.ps1     # run in the signed-in desktop session (no arguments)
 #   app_test_get out/name.png ./shots/     # copy back from C:\apptest\
 #   app_test_screendump ./shots/full.png   # whole guest screen through the QEMU monitor
-#   app_test_effects                       # windows-dev only: rounded corners, shadows and Mica
+#   app_test_effects                       # win11 only: rounded corners, shadows and Mica
 #   app_test_clock                         # Toronto time zone and a clock resync at every boot
-#   app_test_language de-DE                # windows-dev only: display, input, home location and format; en-US restores
+#   app_test_language de-DE                # win11 only: display, input, home location and format; en-US restores
 #   app_test_clean                         # undo the session and remove C:\apptest, whoever left it
 # Scripts that drive UI dot-source C:\apptest\ui-lib.ps1 and save shots in C:\apptest\out.
 #
@@ -22,13 +22,13 @@
 
 app_test_use() {
     case "$1" in
-        win10) APP_TEST_PORT=2230; APP_TEST_CONTAINER=windows10-test; APP_TEST_KNOWN=$HOME/.ssh/known_hosts_windows10_test ;;
-        win11) APP_TEST_PORT=2229; APP_TEST_CONTAINER=windows-dev;    APP_TEST_KNOWN=$HOME/.ssh/known_hosts_windows_dev ;;
+        win10) APP_TEST_PORT=2230; APP_TEST_VM=win10; APP_TEST_KNOWN=$HOME/.ssh/known_hosts_win10 ;;
+        win11) APP_TEST_PORT=2229; APP_TEST_VM=win11; APP_TEST_KNOWN=$HOME/.ssh/known_hosts_win11 ;;
         *) echo "app_test_use: win10 or win11" >&2; return 1 ;;
     esac
     APP_TEST_OPTS=(-o BatchMode=yes -o StrictHostKeyChecking=accept-new -o "UserKnownHostsFile=$APP_TEST_KNOWN"
                    -o IdentitiesOnly=yes -o LogLevel=ERROR -i "$HOME/.ssh/id_ed25519")
-    APP_TEST_USER=$(grep -oP '^USERNAME=\K.*' "$HOME/.secrets/windows-build-tools/windows-dev/vm.env")
+    APP_TEST_USER=$(grep -oP '^USERNAME=\K.*' "$HOME/.secrets/windows-build-tools/test-vms/vm.env")
     # Who this run is, for the C:\apptest owner record; letters, digits, dot, dash and underscore only.
     APP_TEST_OWNER="${APP_TEST_OWNER:-$(basename "$(git rev-parse --show-toplevel 2>/dev/null || pwd)")}"
     APP_TEST_OWNER="${APP_TEST_OWNER//[^A-Za-z0-9._-]/_}"
@@ -40,7 +40,16 @@ app_test_put() { _app_test_claim && _app_test_copy "$1" "C:/apptest/${2:-$(basen
 _app_test_copy() { scp -q "${APP_TEST_OPTS[@]}" -P "$APP_TEST_PORT" "$1" "$APP_TEST_USER@127.0.0.1:$2"; }
 app_test_get() { scp -q "${APP_TEST_OPTS[@]}" -P "$APP_TEST_PORT" "$APP_TEST_USER@127.0.0.1:C:/apptest/$1" "$2"; }
 # Each argument is passed in double quotes, so paths may contain spaces (not double quotes).
-app_test_ps()  { local script="$1"; shift; app_test_ssh "powershell -NoProfile -ExecutionPolicy Bypass -File \"$script\"$(printf ' "%s"' "$@")"; }
+# With no arguments nothing is appended: printf with an empty list still prints its format once, which
+# passed one empty argument and overrode the script's first parameter's default.
+app_test_ps()  {
+    local script="$1" args=""
+    shift
+    if (( $# )); then
+        args="$(printf ' "%s"' "$@")"
+    fi
+    app_test_ssh "powershell -NoProfile -ExecutionPolicy Bypass -File \"$script\"$args"
+}
 # The UI script takes no arguments (quoting through SSH, cmd and a scheduled task is fragile):
 # write any inputs into the script or a file beside it.
 app_test_ui()  { app_test_ps 'C:\apptest\run-interactive.ps1' -Script "$1"; }
@@ -75,7 +84,7 @@ _app_test_claim() {
             app_test_ssh "mkdir C:\\apptest && echo $APP_TEST_OWNER, claimed $(_app_test_now)>C:\\apptest\\owner.txt"
             ;;
         '?unowned')
-            echo "app-test: C:\apptest in $APP_TEST_CONTAINER was left by an earlier run and has no owner record. Its install record:" >&2
+            echo "app-test: C:\apptest in $APP_TEST_VM was left by an earlier run and has no owner record. Its install record:" >&2
             app_test_ssh 'type C:\apptest\installed.txt 2>nul || echo (none)' >&2
             echo "app-test: if that run is over, app_test_clean removes its packages and certificate and frees the folder" >&2
             return 1
@@ -84,7 +93,7 @@ _app_test_claim() {
             return 0
             ;;
         *)
-            echo "app-test: C:\apptest in $APP_TEST_CONTAINER belongs to another run: $state (this run is $APP_TEST_OWNER)" >&2
+            echo "app-test: C:\apptest in $APP_TEST_VM belongs to another run: $state (this run is $APP_TEST_OWNER)" >&2
             echo "app-test: wait until it is done; if it is over and left the folder behind, app_test_clean removes its packages and certificate and frees it" >&2
             return 1
             ;;
@@ -105,11 +114,11 @@ app_test_clean() {
     local here owner script left
     here="$(dirname "${BASH_SOURCE[0]}")"
     if ! app_test_ssh 'if exist C:\apptest\ (exit 0) else (exit 1)'; then
-        echo "app-test: nothing to clean in $APP_TEST_CONTAINER"
+        echo "app-test: nothing to clean in $APP_TEST_VM"
         return 0
     fi
     owner=$(app_test_ssh 'type C:\apptest\owner.txt 2>nul' | tr -d '\r')
-    echo "app-test: cleaning C:\apptest in $APP_TEST_CONTAINER (${owner:-no owner record})"
+    echo "app-test: cleaning C:\apptest in $APP_TEST_VM (${owner:-no owner record})"
     for script in run-interactive.ps1 remove-packages.ps1 screenshot-desktop.ps1; do
         _app_test_copy "$here/$script" "C:/apptest/$script" || return 1
     done
@@ -127,15 +136,15 @@ app_test_clean() {
     app_test_ssh 'rmdir /s /q C:\apptest' && echo "app-test: removed C:\apptest"
 }
 
-# Force Windows 11's window effects (rounded corners, shadows, Mica) on in windows-dev and turn
+# Force Windows 11's window effects (rounded corners, shadows, Mica) on in win11 and turn
 # transparency effects on, then restart the guest once if anything changed. Without a GPU, Windows
 # draws square corners and no Mica, so screenshots would not match a real PC. ForceEffectMode is an
 # undocumented DWM value from third-party sources (Winaero, The Windows Club), not Microsoft
 # documentation; delete it to undo. Needs app_test_lock, since it restarts the shared build VM.
 app_test_effects() {
     local values
-    if [[ "$APP_TEST_CONTAINER" != windows-dev ]]; then
-        echo "app_test_effects: windows-dev only (app_test_use win11); Windows 10 has no rounded corners or Mica" >&2
+    if [[ "$APP_TEST_VM" != win11 ]]; then
+        echo "app_test_effects: win11 only (app_test_use win11); Windows 10 has no rounded corners or Mica" >&2
         return 1
     fi
     values=$(app_test_ssh 'reg query HKLM\SOFTWARE\Microsoft\Windows\Dwm /v ForceEffectMode 2>nul & reg query HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize /v EnableTransparency 2>nul') || return 1
@@ -144,11 +153,11 @@ app_test_effects() {
         return 0
     fi
     if [[ -z "$(_app_test_lock_holder)" ]]; then
-        echo "app_test_effects: this restarts windows-dev; take app_test_lock first" >&2
+        echo "app_test_effects: this restarts win11; take app_test_lock first" >&2
         return 1
     fi
     app_test_ssh 'reg add HKLM\SOFTWARE\Microsoft\Windows\Dwm /v ForceEffectMode /t REG_DWORD /d 2 /f >nul && reg add HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize /v EnableTransparency /t REG_DWORD /d 1 /f >nul' || return 1
-    echo "app-test: window effects set; restarting windows-dev to apply them"
+    echo "app-test: window effects set; restarting win11 to apply them"
     app_test_restart 10 && echo "app-test: window effects are on"
 }
 
@@ -165,14 +174,15 @@ app_test_clock() {
 # Switch the guest user's display language, input language (one keyboard), home location and
 # regional format as a set (vm/app-test/guest-language.ps1, which documents each), or back with en-US;
 # with no argument, print the current settings. The pack must be installed. Windows applies the
-# display language at the next sign-in, so afterwards cold-cycle the guest on its base disk
-# (vm/remote.sh down, then up). A -snapshot session would lose the change with its overlay, so switch
-# before starting one. Needs app_test_lock, since it changes the shared build VM.
+# display language at the next sign-in, so restart the guest afterwards (app_test_restart). In a
+# throwaway session the switch lasts until session-end (vm/app-test/capture-locales.sh switches there,
+# so the base disk stays en-US); on the base disk it changes every later run. Needs app_test_lock,
+# since it changes the shared build VM.
 app_test_language() {
     local script
     script="$(dirname "${BASH_SOURCE[0]}")/guest-language.ps1"
-    if [[ "$APP_TEST_CONTAINER" != windows-dev ]]; then
-        echo "app_test_language: windows-dev only (app_test_use win11); only it has the language packs" >&2
+    if [[ "$APP_TEST_VM" != win11 ]]; then
+        echo "app_test_language: win11 only (app_test_use win11); only it has the language packs" >&2
         return 1
     fi
     _app_test_copy "$script" 'C:/OEM/guest-language.ps1' || return 1
@@ -181,7 +191,7 @@ app_test_language() {
         return
     fi
     if [[ -z "$(_app_test_lock_holder)" ]]; then
-        echo "app_test_language: this changes windows-dev for every later run; take app_test_lock first" >&2
+        echo "app_test_language: this changes win11 for every later run; take app_test_lock first" >&2
         return 1
     fi
     app_test_ps 'C:\OEM\guest-language.ps1' -Language "$1"
@@ -197,12 +207,13 @@ app_test_restart() {
     deadline=$(( $(date +%s) + 300 + $1 * 60 ))
     while :; do
         sleep 10
-        after=$(_app_test_boot_time 2>/dev/null)
+        # Fails while the guest is down; under a caller's set -e that must not end the wait.
+        after=$(_app_test_boot_time 2>/dev/null) || after=
         if [[ -n "$after" && "$after" != "$before" ]]; then
             return 0
         fi
         if (( $(date +%s) >= deadline )); then
-            echo "app-test: $APP_TEST_CONTAINER did not restart within $(( 5 + $1 )) minutes" >&2
+            echo "app-test: $APP_TEST_VM did not restart within $(( 5 + $1 )) minutes" >&2
             return 1
         fi
     done
@@ -221,7 +232,7 @@ app_test_wait() {
     local deadline=$(( $(date +%s) + $1 * 60 ))
     until app_test_ssh 'exit 0' 2>/dev/null; do
         if (( $(date +%s) >= deadline )); then
-            echo "app-test: $APP_TEST_CONTAINER did not answer over SSH within $1 minutes" >&2
+            echo "app-test: $APP_TEST_VM did not answer over SSH within $1 minutes" >&2
             return 1
         fi
         sleep 10
@@ -261,7 +272,7 @@ _app_test_guest_arch() {
     esac
 }
 
-# Hold windows-dev's build lock (the same one vm_transport.py takes), so no build runs against a guest
+# Hold win11's build lock (the same one vm_transport.py takes), so no build runs against a guest
 # that is half-configured for testing. Waits while a build holds it. The holder runs in its own
 # session and outlives the calling shell (agent shells exit after every command): it lasts until
 # app_test_unlock, from any shell, or until APP_TEST_LOCK_MINUTES (default 60) have passed.
@@ -274,7 +285,7 @@ app_test_lock() {
     # forever while it held the lock. A fresh file also means the wait below can never read a
     # previous holder's line. Logs older than a day are removed.
     mkdir -p "$(dirname "$(_app_test_lock_file)")"
-    find "$(dirname "$(_app_test_lock_file)")" -maxdepth 1 -name 'vm-windows-dev.lock.holder.*.log' -mtime +1 -delete 2>/dev/null
+    find "$(dirname "$(_app_test_lock_file)")" -maxdepth 1 -name 'vm-win11.lock.holder.*.log' -mtime +1 -delete 2>/dev/null
     log="$(mktemp "$(_app_test_lock_file).holder.XXXXXX.log")"
     setsid python3 -I -c "
 import sys, time
@@ -283,10 +294,10 @@ import build_lock
 minutes = int(sys.argv[2])
 end = time.localtime(time.time() + minutes * 60)
 expires = time.strftime('%Y-%m-%d ', end) + time.strftime('%I:%M', end).lstrip('0') + (' a.m. ' if end.tm_hour < 12 else ' p.m. ') + time.strftime('%Z', end)
-held = build_lock.acquire('vm-windows-dev', f'app-test, held until {expires}')
-print(f'app-test: holding the vm-windows-dev build lock until {expires}', flush=True)
+held = build_lock.acquire('vm-win11', f'app-test, held until {expires}')
+print(f'app-test: holding the vm-win11 build lock until {expires}', flush=True)
 time.sleep(minutes * 60)
-print(f'app-test: time limit of {minutes} min reached; released the vm-windows-dev build lock', flush=True)
+print(f'app-test: time limit of {minutes} min reached; released the vm-win11 build lock', flush=True)
 " "$tools" "$minutes" >"$log" 2>&1 < /dev/null &
     # setsid forks, so $! is not the holder; follow its log instead. While a build holds the lock,
     # build_lock prints "Waiting for ..." there and this keeps waiting.
@@ -307,13 +318,13 @@ app_test_unlock() {
     local pid
     pid="$(_app_test_lock_holder)"
     if [[ -z "$pid" ]]; then
-        echo "app_test_unlock: no app-test holder of the vm-windows-dev lock is running"
+        echo "app_test_unlock: no app-test holder of the vm-win11 lock is running"
         return 0
     fi
     kill "$pid" || return 1
     # Report release only once the holder has exited and the kernel has dropped its lock.
     for _ in $(seq 1 50); do
-        kill -0 "$pid" 2>/dev/null || { echo "app-test: released the vm-windows-dev build lock (pid $pid)"; return 0; }
+        kill -0 "$pid" 2>/dev/null || { echo "app-test: released the vm-win11 build lock (pid $pid)"; return 0; }
         sleep 0.1
     done
     echo "app_test_unlock: pid $pid did not exit within 5 s" >&2
@@ -331,35 +342,20 @@ _app_test_lock_holder() {
     fi
 }
 
-_app_test_lock_file() { echo "${XDG_CACHE_HOME:-$HOME/.cache}/windows-build-tools/vm-windows-dev.lock"; }
+_app_test_lock_file() { echo "${XDG_CACHE_HOME:-$HOME/.cache}/windows-build-tools/vm-win11.lock"; }
 
-# Run docker against wherever $APP_TEST_CONTAINER runs: this machine's Docker when the local fallback
-# container is up, otherwise the home server's (WINDOWS_VM_DOCKER_HOST, default ssh://home), where
-# vm/remote.sh starts it. SSH reaches either through the same loopback port.
-_app_test_docker() {
-    if [[ "$(docker inspect -f '{{.State.Running}}' "$APP_TEST_CONTAINER" 2>/dev/null)" == true ]]; then
-        docker "$@"
-    else
-        DOCKER_HOST="${WINDOWS_VM_DOCKER_HOST:-ssh://home}" docker "$@"
-    fi
-}
-
-# Whole-screen capture from QEMU (works even with no session script running). Converts the monitor's
-# PPM to PNG with the Python standard library.
+# Whole-screen capture from QEMU (works even with no session script running).
 app_test_screendump() {
     local out="$1" tmp
     tmp=$(mktemp -d)
-    printf 'screendump /tmp/app-test.ppm\n' | _app_test_docker exec -i "$APP_TEST_CONTAINER" sh -c 'nc -q1 -U /run/shm/monitor.sock' >/dev/null 2>&1
-    # The monitor writes the file asynchronously; wait until its size stops changing.
-    local size=-1 now
-    for _ in $(seq 1 20); do
-        sleep 0.5
-        now=$(_app_test_docker exec "$APP_TEST_CONTAINER" stat -c %s /tmp/app-test.ppm 2>/dev/null || echo 0)
-        [[ "$now" -gt 0 && "$now" == "$size" ]] && break
-        size=$now
-    done
-    _app_test_docker cp "$APP_TEST_CONTAINER:/tmp/app-test.ppm" "$tmp/s.ppm" >/dev/null
-    python3 -I - "$tmp/s.ppm" "$out" <<'PY'
+    "$(dirname "${BASH_SOURCE[0]}")/../remote.sh" screendump "$APP_TEST_VM" "$tmp/s.ppm" || { rm -rf "$tmp"; return 1; }
+    _app_test_ppm_to_png "$tmp/s.ppm" "$out"
+    rm -rf "$tmp"
+}
+
+# Convert the monitor's PPM ($1) to a PNG ($2) with the Python standard library.
+_app_test_ppm_to_png() {
+    python3 -I - "$1" "$2" <<'PY'
 import struct, sys, zlib
 data = open(sys.argv[1], "rb").read()
 magic, size, depth, pixels = data.split(b"\n", 3)
@@ -371,5 +367,4 @@ png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, heigh
 png += chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b"")
 open(sys.argv[2], "wb").write(png)
 PY
-    rm -rf "$tmp"
 }

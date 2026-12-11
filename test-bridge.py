@@ -101,7 +101,7 @@ class AppTestLockTests(unittest.TestCase):
     def assert_vm_lock_held(self, cache, held):
         with mock.patch.dict(os.environ, XDG_CACHE_HOME=cache):
             try:
-                build_lock.acquire('vm-windows-dev', 'probe', no_wait=True).close()
+                build_lock.acquire('vm-win11', 'probe', no_wait=True).close()
                 is_held = False
             except build_lock.BuildLockBusy:
                 is_held = True
@@ -112,7 +112,7 @@ class AppTestLockTests(unittest.TestCase):
             locked = self.app_test(cache, 'app_test_lock')
             try:
                 self.assertEqual(locked.returncode, 0, locked.stderr)
-                self.assertIn('holding the vm-windows-dev build lock', locked.stdout)
+                self.assertIn('holding the vm-win11 build lock', locked.stdout)
                 self.assert_vm_lock_held(cache, True)
             finally:
                 unlocked = self.app_test(cache, 'app_test_unlock')
@@ -122,7 +122,7 @@ class AppTestLockTests(unittest.TestCase):
     def test_unlock_never_touches_a_real_builds_lock(self):
         with tempfile.TemporaryDirectory(prefix='app-test-lock-') as cache:
             with mock.patch.dict(os.environ, XDG_CACHE_HOME=cache):
-                held = build_lock.acquire('vm-windows-dev', '/development/some-app')
+                held = build_lock.acquire('vm-win11', '/development/some-app')
             with held:
                 result = self.app_test(cache, 'app_test_unlock')
                 self.assertIn('no app-test holder', result.stdout)
@@ -137,7 +137,7 @@ class AppTestClaimTests(unittest.TestCase):
     # Stand-ins for the guest: the owner query answers with $FAKE_STATE (as cmd would, with CRLF),
     # the install record query with one entry, and every SSH command and copy is logged.
     STUBS = r'''
-APP_TEST_CONTAINER=windows-dev
+APP_TEST_VM=win11
 APP_TEST_OWNER=alpha
 app_test_ssh() {
     echo "ssh $*" >> "$LOG"
@@ -193,7 +193,7 @@ class AppTestRestartTests(unittest.TestCase):
     # Stand-ins for the guest and the clock: the boot time query answers from $BOOTS, one line per
     # call (an empty line is a guest that does not answer), and each date call is 60 seconds later.
     STUBS = r'''
-APP_TEST_CONTAINER=windows-dev
+APP_TEST_VM=win11
 app_test_ssh() {
     echo "ssh $*" >> "$LOG"
     case "$*" in
@@ -648,15 +648,33 @@ class VmTransportChoiceTests(unittest.TestCase):
     def test_the_environment_variable_forces_its_destination(self):
         self.assertEqual(self.choose(False, env_vm='other-vm'), 'other-vm')
 
-    def test_the_flag_uses_the_running_windows_dev_vm(self):
-        self.assertEqual(self.choose(True, running=True), 'windows-dev')
+    def test_the_flag_uses_the_running_win11_vm(self):
+        self.assertEqual(self.choose(True, running=True), 'win11')
 
     def test_the_flag_without_a_vm_says_how_to_start_one(self):
-        with self.assertRaisesRegex(RuntimeError, '--vm needs the windows-dev VM running'):
+        with self.assertRaisesRegex(RuntimeError, '--vm needs the win11 VM running'):
             self.choose(True)
 
     def test_neither_leaves_the_usual_choice(self):
         self.assertIsNone(self.choose(False, running=True))
+
+    def vm_running(self, socket, answer=0):
+        """_vm_running() with the tunnel socket present or not and its SSH check exiting answer."""
+        with tempfile.TemporaryDirectory(prefix='windows-bridge-tunnel-') as cache:
+            if socket:
+                (Path(cache) / 'windows-build-tools').mkdir()
+                (Path(cache) / 'windows-build-tools/tunnel-win11.sock').write_text('')
+            with mock.patch.dict(os.environ, {'XDG_CACHE_HOME': cache}), \
+                    mock.patch.object(vm_transport.subprocess, 'run',
+                                      return_value=subprocess.CompletedProcess([], answer)) as run:
+                return vm_transport._vm_running(), run.call_count
+
+    def test_no_tunnel_means_no_vm_and_no_ssh_call(self):
+        self.assertEqual(self.vm_running(False), (False, 0))
+
+    def test_an_open_tunnel_means_the_vm_is_up(self):
+        self.assertEqual(self.vm_running(True), (True, 1))
+        self.assertEqual(self.vm_running(True, answer=255), (False, 1))
 
     def test_the_bridge_builds_in_the_vm_although_pwsh_is_on_the_path(self):
         spec = importlib.util.spec_from_file_location('windows_build', BRIDGE)
@@ -669,7 +687,7 @@ class VmTransportChoiceTests(unittest.TestCase):
             (repo / 'windows-build.json').write_text(json.dumps({'project': 'Lib/Lib.csproj'}))
             argv = ['windows-build.py', '--repo', str(repo), '--build-only']
             with mock.patch.object(sys, 'argv', argv), \
-                    mock.patch.dict(os.environ, {'WINDOWS_BUILD_VM': 'windows-dev'}), \
+                    mock.patch.dict(os.environ, {'WINDOWS_BUILD_VM': 'win11'}), \
                     mock.patch.object(bridge.shutil, 'which', return_value='/mnt/c/pwsh.exe'), \
                     mock.patch.object(bridge.vm_transport, 'run', return_value=0) as run:
                 self.assertEqual(bridge.main(), 0)

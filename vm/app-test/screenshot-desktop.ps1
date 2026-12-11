@@ -27,7 +27,7 @@ widgets" policy, because Windows 11 refuses writes to the per-user TaskbarDa set
 to perform an unauthorized operation"). File Explorer's taskbar pin has no unpin command a script
 can call, so it stays.
 
-Rounded corners, shadows and Mica also need app_test_effects on windows-dev; this script reports
+Rounded corners, shadows and Mica also need app_test_effects on win11; this script reports
 whether that is set but does not change it, because it needs a restart.
 
 .PARAMETER Mode Prepare or Restore.

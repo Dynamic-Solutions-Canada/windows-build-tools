@@ -3,11 +3,10 @@
 Keep the guest clock right: Toronto time zone, and a time resync at every boot.
 
 .DESCRIPTION
-The dockurr/windows image starts QEMU with "-rtc base=localtime", so the guest's hardware clock
-holds the container's local time, and Windows reads it as local time in the guest's own time zone.
-The compose files set the container to TZ=America/Toronto; this script sets the guest to the
-matching "Eastern Standard Time" zone. If the two disagree, the guest boots hours off (a UTC
-container with the image's default Pacific guest booted 8 hours ahead).
+Sets the guest to the "Eastern Standard Time" zone (Toronto). The Proxmox VMs keep their hardware
+clock in UTC (localtime 0), and both guests have RealTimeIsUniversal set, so Windows reads it as UTC;
+without that value Windows would read the UTC clock as Toronto time and boot hours off. (The
+dockurr/windows containers these guests came from kept a local-time clock instead.)
 
 It also registers the "Clock resync" scheduled task, which runs this script with -Resync as SYSTEM
 at startup. That corrects whatever the hardware clock got wrong, including a clock Windows wrote

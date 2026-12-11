@@ -6,7 +6,7 @@ Run a PowerShell script inside the guest's signed-in desktop session and wait fo
 SSH sessions run outside the desktop, so UI Automation, screenshots and theme changes made there do
 not reach what is on screen. This registers a one-off scheduled task for the signed-in user with an
 interactive logon, runs it, waits for it to finish (or for -TimeoutSeconds), prints its transcript and
-removes the task. The guest must have a user signed in (the dockurr image signs in automatically).
+removes the task. The guest must have a user signed in (both test VMs sign in automatically).
 
 .PARAMETER Script  Path in the guest of the script to run. It takes no arguments: quoting through SSH,
                    cmd and a scheduled task is fragile, so write any inputs into the script itself.

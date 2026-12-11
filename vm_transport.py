@@ -1,4 +1,4 @@
-"""Run a bridge build inside the windows-dev VM over key-only SSH.
+"""Run a bridge build inside the win11 VM over key-only SSH.
 
 The VM has no view of the WSL checkout, so this transport snapshots the source on
 the Linux side, streams it into the VM user's TEMP/WindowsAppBuilds, runs the same
@@ -25,42 +25,33 @@ SSH_OPTIONS = ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10']
 RETURNED_FILES = ('build.log', 'console.log', 'result.json')
 
 
-DEFAULT_VM = 'windows-dev'
-# Where windows-dev normally runs: the home server's Docker, reached over SSH (vm/remote.sh). The
-# local Docker is the fallback, and is checked first so a local VM always wins.
-REMOTE_DOCKER_HOST = os.environ.get('WINDOWS_VM_DOCKER_HOST', 'ssh://home')
-
-
-def _container_running(docker_host):
-    """True when windows-dev is up in the given Docker (None: this machine's own).
-
-    Any Docker or SSH failure, or no answer within 10 seconds, counts as not running.
-    """
-    env = dict(os.environ)
-    if docker_host:
-        env['DOCKER_HOST'] = docker_host
-    try:
-        state = subprocess.run(['docker', 'inspect', '-f', '{{.State.Running}}', DEFAULT_VM],
-                               capture_output=True, text=True, timeout=10, env=env)
-    except (OSError, subprocess.TimeoutExpired):
-        return False
-    return state.returncode == 0 and state.stdout.strip() == 'true'
+DEFAULT_VM = 'win11'
 
 
 def _vm_running():
-    """True when the windows-dev container is up locally or on the home server.
+    """True when win11 is up on the Proxmox server, as vm/remote.sh's tunnel shows.
 
-    The remote VM is reached through vm/remote.sh's SSH tunnel on the same loopback port as the
-    local one, so the SSH destination is the same either way.
+    vm/remote.sh opens an SSH tunnel to the VM when it starts it, and the tunnel closes by itself when
+    the VM stops, so an open tunnel is the VM's own "up" signal. The check asks only the local SSH
+    control socket: builds on a machine with no VM make no network call. Any failure, or no answer
+    within 10 seconds, counts as not running.
     """
-    return _container_running(None) or _container_running(REMOTE_DOCKER_HOST)
+    cache = os.environ.get('XDG_CACHE_HOME') or os.path.join(os.path.expanduser('~'), '.cache')
+    socket = os.path.join(cache, 'windows-build-tools', f'tunnel-{DEFAULT_VM}.sock')
+    if not os.path.exists(socket):
+        return False
+    try:
+        return subprocess.run(['ssh', '-S', socket, '-O', 'check', 'placeholder'],
+                              capture_output=True, timeout=10).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
 
 
 def vm_host():
     """Return the SSH destination for the VM, or None when the VM transport does not apply.
 
-    WINDOWS_BUILD_VM selects a destination explicitly. Otherwise a running windows-dev
-    container is used automatically, so projects need no extra setting. The VM is never
+    WINDOWS_BUILD_VM selects a destination explicitly. Otherwise a running win11
+    VM is used automatically, so projects need no extra setting. The VM is never
     started here: starting it reserves memory and is the caller's decision.
     """
     explicit = os.environ.get('WINDOWS_BUILD_VM')
@@ -75,7 +66,7 @@ def forced_vm_host(requested):
     requested: the bridge's --vm flag. Setting WINDOWS_BUILD_VM forces it too, even on a machine
     with host build tools (pwsh.exe on the WSL path): a destination that was named but silently
     ignored would build somewhere the caller did not ask for. --vm without WINDOWS_BUILD_VM needs
-    the windows-dev container running, and raises a RuntimeError saying how to start it.
+    the win11 VM running, and raises a RuntimeError saying how to start it.
     """
     host = vm_host()
     if os.environ.get('WINDOWS_BUILD_VM'):
@@ -83,7 +74,7 @@ def forced_vm_host(requested):
     if not requested:
         return None
     if host is None:
-        raise RuntimeError('--vm needs the windows-dev VM running (/development/windows-build-tools/vm/remote.sh up) '
+        raise RuntimeError('--vm needs the win11 VM running (/development/windows-build-tools/vm/remote.sh up) '
                            'or WINDOWS_BUILD_VM naming an SSH destination')
     return host
 
@@ -183,7 +174,7 @@ def run(args, repo, config, snapshot_source, scripts_dir):
     """
     host = vm_host()
     if args.install or args.dev or args.skip_build or not (args.build_only or args.no_sign):
-        raise RuntimeError('The windows-dev VM transport supports only --build-only and --no-sign builds; '
+        raise RuntimeError('The win11 VM transport supports only --build-only and --no-sign builds; '
                            'signed builds and installs need the dev signing key in the VM, which is not authorized')
 
     # Queue behind other runs on this VM only; local Windows builds use their own lock.

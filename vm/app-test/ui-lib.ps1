@@ -235,7 +235,7 @@ function Select-ComboOption($Combo, [string]$Match, [int]$Index = -1) {
 
 <#
 Place a window at the top left of the work area, at most $Width wide and as tall as the work area.
-Test VMs have small screens (windows-dev is 1280 x 800): a window that runs under the taskbar hides
+Test VMs have small screens (win11 is 1280 x 800): a window that runs under the taskbar hides
 its lower navigation items, and clicks meant for them land on the taskbar.
 #>
 function Set-WindowFitted($Window, [int]$Width = 1100) {

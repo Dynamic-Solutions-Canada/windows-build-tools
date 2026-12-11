@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Bring the windows10-test guest up to the last public Windows 10 22H2 cumulative update, so it
+# Bring the win10 guest up to the last public Windows 10 22H2 cumulative update, so it
 # matches a patched user's PC rather than the May 2023 install media. Re-runnable: it does nothing
 # when the guest is already at that build or later.
 #
@@ -9,7 +9,7 @@
 # Security Updates, so every patched Windows 10 PC is at this build or later. Later ESU updates need
 # an ESU licence this unactivated guest cannot have.
 #
-# Usage, from the repo root, with windows10-test running and nothing else using it:
+# Usage, from the repo root, with win10 running and nothing else using it:
 #   vm/win10-update.sh
 # Takes roughly an hour: a 730 MB download (kept for re-runs), the install, and a long first reboot.
 set -euo pipefail
@@ -19,7 +19,7 @@ TARGET_UBR=6456
 MSU_URL='https://catalog.s.download.windowsupdate.com/c/msdownload/update/software/secu/2025/10/windows10.0-kb5066791-x64_3210d264091be5effb3253d05397c4daefba44c8.msu'
 # Microsoft Update Catalog digest, also embedded in the file name.
 MSU_SHA1=3210d264091be5effb3253d05397c4daefba44c8
-CACHE="$HOME/.local/share/windows10-test/updates"
+CACHE="$HOME/.local/share/win10/updates"
 MSU="$CACHE/windows10.0-kb5066791-x64.msu"
 
 # shellcheck source=app-test/app-test.sh
@@ -37,8 +37,8 @@ guest_build() {
 }
 
 # Phase 1: confirm the guest is up and still needs the update.
-[[ "$(_app_test_docker inspect -f '{{.State.Running}}' "$APP_TEST_CONTAINER" 2>/dev/null)" == true ]] ||
-    { echo "win10-update: start it first: vm/remote.sh up win10 (home server), or docker compose -f vm/compose.win10.yml up -d (local fallback)" >&2; exit 1; }
+"$(dirname "${BASH_SOURCE[0]}")/remote.sh" running win10 ||
+    { echo "win10-update: start it first: vm/remote.sh up win10" >&2; exit 1; }
 app_test_wait 15
 before=$(guest_build)
 if (( ${before#*.} >= TARGET_UBR )) && [[ "${before%%.*}" == "$TARGET_BUILD" ]]; then

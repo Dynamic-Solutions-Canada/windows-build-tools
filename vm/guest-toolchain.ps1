@@ -1,6 +1,6 @@
-# Installs the bridge's Windows toolchain in the windows-dev guest. Run elevated over SSH:
-#   scp vm/guest-toolchain.ps1 windows-dev:C:/OEM/guest-toolchain.ps1
-#   ssh windows-dev powershell -NoProfile -ExecutionPolicy Bypass -File C:\OEM\guest-toolchain.ps1
+# Installs the bridge's Windows toolchain in the win11 guest. Run elevated over SSH:
+#   scp vm/guest-toolchain.ps1 win11:C:/OEM/guest-toolchain.ps1
+#   ssh win11 powershell -NoProfile -ExecutionPolicy Bypass -File C:\OEM\guest-toolchain.ps1
 # Safe to re-run: each step skips work that is already done. Versions are pinned so a
 # rebuilt VM matches; bump them deliberately (the .NET band must satisfy each repo's global.json).
 param(
