@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Build a WSL working tree in a fresh Windows TEMP directory using host tools."""
 import argparse
-from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -9,9 +8,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import uuid
 
 import build_lock
+import build_output
 import host_platform
 import stage_cleanup
 import staged_packages
@@ -216,16 +215,6 @@ def windows_temp_path(powershell):
         raise subprocess.CalledProcessError(result.returncode, command, result.stdout, result.stderr)
 
 
-def latest_dev_package(repo, platform, store_identity=False):
-    """Find the newest successful dev artifact for this platform, excluding failures."""
-    candidates = sorted((repo / '.artifacts/windows-build').glob('*/result.json'), reverse=True)
-    for path in candidates:
-        result = json.loads(path.read_text(encoding='utf-8-sig'))
-        if (result.get('success') and result.get('dev') and result.get('platform') == platform
-                and bool(result.get('store_identity', False)) == store_identity):
-            return path.parent
-    raise FileNotFoundError('No successful dev package for this platform; run npm run build:desktop first')
-
 def main():
     """Stage, invoke Windows, return artifacts/logs, and clean only this build's TEMP.
 
@@ -284,9 +273,8 @@ def main():
     for old_stage in stage_cleanup.prune_old_stages(stage_parent):
         print(f'Removed old build stage: {old_stage}', flush=True)
     stage = Path(tempfile.mkdtemp(prefix=repo.name + '-', dir=stage_parent))
-    build_id = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ') + '-' + uuid.uuid4().hex[:8]
-    output = repo / '.artifacts' / 'windows-build' / build_id
-    output.mkdir(parents=True)
+    # This run's folder; older runs beyond the retention in build_output.py go now.
+    output = build_output.create_build_output(repo)
     code = 1
     process = None
     cleanup_allowed = True
@@ -294,7 +282,7 @@ def main():
         print(f'Staging {repo.name} in {windows_path(stage)}', flush=True)
         (stage / 'source').mkdir()
         if args.skip_build:
-            previous = latest_dev_package(repo, args.platform, args.store_identity)
+            previous = build_output.latest_dev_package(repo, args.platform, args.store_identity)
             shutil.copytree(previous / 'artifacts', stage / 'artifacts')
         else:
             source_directory = config.get('source_directory', '.')

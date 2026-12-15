@@ -4,6 +4,7 @@ Packaging is a tiny fixture, not an app build. Full app MSIX builds are verified
 separately. No fixture touches certificate stores or installed packages.
 """
 from concurrent.futures import ThreadPoolExecutor
+import contextlib
 import errno
 import importlib.util
 import io
@@ -22,6 +23,7 @@ import signal
 import sys
 
 import build_lock
+import build_output
 import host_platform
 import stage_cleanup
 import staged_packages
@@ -584,6 +586,82 @@ class StageCleanupTests(unittest.TestCase):
             self.assertFalse(old.exists())
             for kept in (fresh, still_logging, not_a_stage, parent / 'loose-file-12345678'):
                 self.assertTrue(kept.exists(), kept)
+
+
+class BuildOutputRetentionTests(unittest.TestCase):
+    """Old .artifacts/windows-build runs are pruned, except ones still reusable or still running."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory(prefix='windows-bridge-retention-')
+        self.addCleanup(directory.cleanup)
+        self.repo = Path(directory.name)
+        self.root = build_output.builds_root(self.repo)
+        self.root.mkdir(parents=True)
+        self.now = time.time()
+
+    def build(self, day, result=None, age_days=2):
+        """Create a build folder dated December `day`, with an optional result.json, aged `age_days`."""
+        folder = self.root / f'202612{day:02d}T120000Z-{day:08x}'
+        folder.mkdir()
+        if result is not None:
+            (folder / 'result.json').write_text(json.dumps(result))
+        stamp = self.now - age_days * 24 * 60 * 60
+        for path in [*folder.iterdir(), folder]:
+            os.utime(path, (stamp, stamp))
+        return folder
+
+    def test_keeps_the_newest_builds_and_removes_the_rest_oldest_first(self):
+        failed = {'success': False}
+        builds = [self.build(day, failed) for day in range(1, 8)]
+
+        removed = build_output.prune_old_builds(self.repo, keep=4, now=self.now)
+
+        self.assertEqual(removed, builds[:3])
+        self.assertEqual(sorted(self.root.iterdir()), builds[3:])
+
+    def test_keeps_the_newest_reusable_dev_build_of_each_family_however_old(self):
+        x64 = self.build(1, {'success': True, 'dev': True, 'platform': 'x64'})
+        older_x64 = self.build(2, {'success': True, 'dev': True, 'platform': 'x64'})
+        store = self.build(3, {'success': True, 'dev': True, 'platform': 'x64', 'store_identity': True})
+        not_dev = self.build(4, {'success': True, 'dev': False, 'platform': 'ARM64'})
+        newer = [self.build(day, {'success': False}) for day in range(5, 7)]
+
+        removed = build_output.prune_old_builds(self.repo, keep=2, now=self.now)
+
+        self.assertEqual(removed, [x64, not_dev])
+        for kept in (older_x64, store, *newer):
+            self.assertTrue(kept.exists(), kept)
+        self.assertEqual(build_output.latest_dev_package(self.repo, 'x64'), older_x64)
+        self.assertEqual(build_output.latest_dev_package(self.repo, 'x64', True), store)
+
+    def test_leaves_unfinished_recent_builds_and_foreign_entries_alone(self):
+        running = self.build(1, result=None, age_days=0)
+        abandoned = self.build(2, result=None, age_days=3)
+        foreign = self.root / '20261021T231556Z-79d9bbda-package'
+        foreign.mkdir()
+        (self.root / 'laptop-delivery.json').write_text('{}')
+        newest = self.build(3, {'success': True})
+
+        removed = build_output.prune_old_builds(self.repo, keep=1, now=self.now)
+
+        self.assertEqual(removed, [abandoned])
+        for kept in (running, foreign, self.root / 'laptop-delivery.json', newest):
+            self.assertTrue(kept.exists(), kept)
+
+    def test_a_missing_build_folder_prunes_nothing(self):
+        self.assertEqual(build_output.prune_old_builds(self.repo / 'elsewhere', now=self.now), [])
+
+    def test_create_counts_the_new_run_among_the_kept_builds(self):
+        builds = [self.build(day, {'success': False}) for day in range(1, 6)]
+
+        with contextlib.redirect_stdout(io.StringIO()) as printed:
+            output = build_output.create_build_output(self.repo)
+
+        self.assertTrue(output.is_dir())
+        self.assertRegex(output.name, build_output.BUILD_NAME)
+        kept = sorted(self.root.iterdir())
+        self.assertEqual(kept, [*builds[-(build_output.KEEP_RECENT_BUILDS - 1):], output])
+        self.assertIn('Removed old build output:', printed.getvalue())
 
 
 class StagedPackagesTests(unittest.TestCase):

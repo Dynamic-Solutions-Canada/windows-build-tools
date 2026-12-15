@@ -47,6 +47,8 @@ process tree before cleanup. If it cannot confirm the process stopped, it
 reports and preserves the directory for recovery rather than deleting active
 inputs. A delete that fails is reported with the folder's path and never changes the build's exit code; the transient "Cannot allocate memory" that WSL's `/mnt/c` client can return when memory is fragmented is retried first. Each build starts by removing the bridge's own stage folders left untouched for over a day, and prints each one it removed. Build IDs are UTC identifiers, not displayed appointment times.
 
+Each build also prunes the repository's `.artifacts/windows-build/`, printing each folder it removes. It keeps the newest four runs (this one and the three before it), the newest successful dev build for each platform and package family (the one `--skip-build` reinstalls, however old), and any run without a `result.json` that changed in the last day, since a local and a VM build of the same repository can run at once. Only folders named like a build ID are touched. Deliverables merged into `.artifacts/packages/` are not affected.
+
 Build and install commands assign a higher four-part dev version only in the
 temporary source copy. Tracked release versions stay unchanged. A per-app Windows
 mutex serializes dev builds and installs. Store packaging keeps the tracked

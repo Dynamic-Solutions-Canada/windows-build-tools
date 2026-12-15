@@ -8,7 +8,6 @@ Only unsigned work is supported (compile-only and --no-sign packaging). Signed
 builds and installation would need the private dev signing key inside the VM and
 a signed-in desktop session; both stay out of scope until explicitly authorized.
 """
-from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -185,9 +184,9 @@ def run(args, repo, config, snapshot_source, scripts_dir):
         args.platform = _guest_platform(host)
         print(f'Platform: {args.platform} ({host}; pass --platform to override)', flush=True)
 
-    build_id = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ') + '-' + uuid.uuid4().hex[:8]
-    output = repo / '.artifacts' / 'windows-build' / build_id
-    output.mkdir(parents=True)
+    # This run's folder; older runs beyond the retention in build_output.py go now.
+    import build_output
+    output = build_output.create_build_output(repo)
     remote_stage = _remote_stage(host, repo.name)
     code = 1
     cleanup_allowed = True

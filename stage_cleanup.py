@@ -42,11 +42,12 @@ def remove_stage(stage):
     return False
 
 
-def _last_change(folder):
+def last_change(folder):
     """The newest modification time of a folder and its top-level entries, in epoch seconds.
 
-    A build rewrites its logs at the stage's top level, so this tracks a stage still in use more
+    A build rewrites its logs at the folder's top level, so this tracks a folder still in use more
     closely than the folder's own time, which changes only when entries are added or removed.
+    Also used by build_output to spot a build output folder that may still be in use.
     """
     times = [folder.stat().st_mtime]
     for entry in os.scandir(folder):
@@ -67,7 +68,7 @@ def prune_old_stages(stage_parent, now=None):
         if not entry.is_dir() or entry.is_symlink() or not STAGE_NAME.match(entry.name):
             continue
         try:
-            age = now - _last_change(entry)
+            age = now - last_change(entry)
         except OSError as error:
             print(f'Warning: could not inspect old stage ({error.strerror}): {entry}', file=sys.stderr, flush=True)
             continue

@@ -9,6 +9,7 @@ from unittest.mock import patch
 spec=importlib.util.spec_from_file_location('bridge',str(Path(__file__).with_name('windows-build.py')))
 bridge=importlib.util.module_from_spec(spec)
 spec.loader.exec_module(bridge)
+import build_output
 
 class StoreIdentityTests(unittest.TestCase):
     def test_requires_signed_versioned_package(self):
@@ -27,9 +28,9 @@ class StoreIdentityTests(unittest.TestCase):
                 out.mkdir(parents=True)
                 report=dict(success=success,dev=True,platform='ARM64',store_identity=store_mode)
                 (out/'result.json').write_text(json.dumps(report))
-            self.assertEqual(bridge.latest_dev_package(repo,'ARM64').name,'01-dev')
-            self.assertEqual(bridge.latest_dev_package(repo,'ARM64',True).name,'02-store')
-            with self.assertRaises(FileNotFoundError): bridge.latest_dev_package(repo,'x64',True)
+            self.assertEqual(build_output.latest_dev_package(repo,'ARM64').name,'01-dev')
+            self.assertEqual(build_output.latest_dev_package(repo,'ARM64',True).name,'02-store')
+            with self.assertRaises(FileNotFoundError): build_output.latest_dev_package(repo,'x64',True)
 
     def test_store_identity_signs_with_its_publishers_key(self):
         dynamic={'store_publisher':'CN=B55B96A5-F10C-49D3-8D0B-7260EDBE7625'}
