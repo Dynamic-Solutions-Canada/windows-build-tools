@@ -1,21 +1,23 @@
 #!/usr/bin/env bash
-# Run a Windows test VM on the Proxmox server and reach it from WSL through an SSH tunnel on fixed
-# loopback ports, so `ssh win11`, the build bridge and vm/app-test always find it at the same
-# address. From the repo root:
-#   vm/remote.sh up [win11|win10]         # checks, start the VM, open the tunnel
-#   vm/remote.sh down [win11|win10]       # shut the guest down cleanly, close the tunnel
-#   vm/remote.sh tunnel [win11|win10]     # open the tunnel only (the VM is already running)
-#   vm/remote.sh status [win11|win10]     # VM state, the server's free memory and disk, the tunnel
-#   vm/remote.sh session-start [win11|win10]   # throwaway session: snapshot the stopped VM, then up
-#   vm/remote.sh session-end [win11|win10]     # down, then roll the disk and settings back
-#   vm/remote.sh running [win11|win10]    # exit 0 when the VM runs
-#   vm/remote.sh screendump [win11|win10] <local.ppm>   # whole screen through the QEMU monitor
-# win11 (win11, the build and Store-capture VM) is the default.
+# Run a test VM (Windows, or the Android one) on the Proxmox server and reach it from WSL through an
+# SSH tunnel on fixed loopback ports, so `ssh win11`, the build bridge, vm/app-test and adb always
+# find it at the same address. From the repo root:
+#   vm/remote.sh up [vm]         # checks, start the VM, open the tunnel
+#   vm/remote.sh down [vm]       # shut the guest down cleanly, close the tunnel
+#   vm/remote.sh tunnel [vm]     # open the tunnel only (the VM is already running)
+#   vm/remote.sh status [vm]     # VM state, the server's free memory and disk, the tunnel
+#   vm/remote.sh session-start [vm]   # throwaway session: snapshot the stopped VM, then up
+#   vm/remote.sh session-end [vm]     # down, then roll the disk and settings back
+#   vm/remote.sh running [vm]    # exit 0 when the VM runs
+#   vm/remote.sh screendump <vm> <local.ppm>   # whole screen through the QEMU monitor (for
+#                                               # android, the Debian console; use adb screencap)
+# <vm> is win11 (the build and Store-capture VM, and the default), win10, or android (the emulator
+# VM; its setup and adb use are in /development/android-vm/README.md).
 #
 # The guests are ordinary Proxmox VMs (qm), on the server's private NAT bridge (vmbr1) with fixed
 # addresses and no public ports: only this tunnel, through the server's own SSH, reaches them. They
 # start only on demand and are excluded from the server's nightly backup. (Until December 11, 2026
-# they ran as dockurr/windows containers on the home server; these VMs were made from those disks.)
+# the Windows ones ran as dockurr/windows containers on the home server; these VMs were made from those disks.)
 #
 # A throwaway session replaces QEMU's -snapshot: session-start takes a Proxmox snapshot of the stopped
 # VM, and session-end shuts it down and rolls back to it, settings included, so whatever the session
@@ -32,7 +34,7 @@ TUNNEL_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/windows-build-tools"
 # Memory the server keeps available for its other guests while a test VM runs, in MB.
 SERVER_RESERVE_MB=4096
 # Free space the image storage must keep before a start, in GB: the guests' qcow2 disks grow as
-# Windows writes, and a throwaway session's snapshot keeps the old blocks until session-end.
+# the guest writes, and a throwaway session's snapshot keeps the old blocks until session-end.
 SERVER_MIN_DISK_GB=40
 SERVER_STORAGE_PATH=/var/lib/vz
 SESSION_SNAPSHOT=apptest-session
@@ -53,8 +55,14 @@ use_vm() {
             GUEST_IP=10.77.0.111
             FORWARDS=(2230:22 3390:3389)
             ;;
+        android)
+            NAME=android
+            VMID=112
+            GUEST_IP=10.77.0.112
+            FORWARDS=(2231:22 5555:5555)
+            ;;
         *)
-            echo "remote.sh: unknown VM '$1' (win11 or win10)" >&2
+            echo "remote.sh: unknown VM '$1' (win11, win10 or android)" >&2
             exit 2
             ;;
     esac
@@ -143,10 +151,10 @@ cmd_up() {
     check_can_start
     server "qm start $VMID"
     open_tunnel
-    echo "remote.sh: $NAME is starting on $SSH_HOST; Windows takes a minute or two to answer over SSH"
+    echo "remote.sh: $NAME is starting on $SSH_HOST; it takes a minute or two to answer"
 }
 
-# Shut Windows down cleanly, giving it two minutes, then close the
+# Shut the guest down cleanly, giving it two minutes, then close the
 # tunnel. A guest that has not stopped by then is stopped hard, so the next start never finds it
 # half-running.
 cmd_down() {
@@ -239,8 +247,8 @@ main() {
         running) [[ "$(vm_state)" == running ]] ;;
         screendump) cmd_screendump "${3:?screendump needs an output path}" ;;
         *)
-            echo "usage: vm/remote.sh up|down|tunnel|status|session-start|session-end|running [win11|win10]" >&2
-            echo "       vm/remote.sh screendump win11|win10 <out.ppm>" >&2
+            echo "usage: vm/remote.sh up|down|tunnel|status|session-start|session-end|running [win11|win10|android]" >&2
+            echo "       vm/remote.sh screendump win11|win10|android <out.ppm>" >&2
             exit 2
             ;;
     esac
