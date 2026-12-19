@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run a test VM (Windows, or the Android one) on the Proxmox server and reach it from WSL through an
+# Run a test VM (Windows, Linux or the Android one) on the Proxmox server and reach it from WSL through an
 # SSH tunnel on fixed loopback ports, so `ssh win11`, the build bridge, vm/app-test and adb always
 # find it at the same address. From the repo root:
 #   vm/remote.sh up [vm]         # checks, start the VM, open the tunnel
@@ -11,8 +11,9 @@
 #   vm/remote.sh running [vm]    # exit 0 when the VM runs
 #   vm/remote.sh screendump <vm> <local.ppm>   # whole screen through the QEMU monitor (for
 #                                               # android, the Debian console; use adb screencap)
-# <vm> is win11 (the build and Store-capture VM, and the default), win10, or android (the emulator
-# VM; its setup and adb use are in /development/android-vm/README.md).
+# <vm> is win11 (the build and Store-capture VM, and the default), win10, linux (an Ubuntu desktop,
+# set up by vm/linux/guest-setup.sh), or android (the emulator VM; its setup and adb use are in
+# /development/android-vm/README.md).
 #
 # The guests are ordinary Proxmox VMs (qm), on the server's private NAT bridge (vmbr1) with fixed
 # addresses and no public ports: only this tunnel, through the server's own SSH, reaches them. They
@@ -55,6 +56,12 @@ use_vm() {
             GUEST_IP=10.77.0.111
             FORWARDS=(2230:22 3390:3389)
             ;;
+        linux)
+            NAME=linux
+            VMID=113
+            GUEST_IP=10.77.0.113
+            FORWARDS=(2232:22)
+            ;;
         android)
             NAME=android
             VMID=112
@@ -62,7 +69,7 @@ use_vm() {
             FORWARDS=(2231:22 5555:5555)
             ;;
         *)
-            echo "remote.sh: unknown VM '$1' (win11, win10 or android)" >&2
+            echo "remote.sh: unknown VM '$1' (win11, win10, linux or android)" >&2
             exit 2
             ;;
     esac
@@ -247,8 +254,8 @@ main() {
         running) [[ "$(vm_state)" == running ]] ;;
         screendump) cmd_screendump "${3:?screendump needs an output path}" ;;
         *)
-            echo "usage: vm/remote.sh up|down|tunnel|status|session-start|session-end|running [win11|win10|android]" >&2
-            echo "       vm/remote.sh screendump win11|win10|android <out.ppm>" >&2
+            echo "usage: vm/remote.sh up|down|tunnel|status|session-start|session-end|running [win11|win10|linux|android]" >&2
+            echo "       vm/remote.sh screendump win11|win10|linux|android <out.ppm>" >&2
             exit 2
             ;;
     esac

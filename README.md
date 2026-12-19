@@ -112,7 +112,7 @@ and leave changes uncommitted unless a commit is explicitly requested.
 
 ## win11 VM (when this PC has no Windows build tools)
 
-The test VMs run on the Proxmox server (ssh alias `proxmox`, logging in as root, which `qm` needs) as ordinary Proxmox VMs, `win11` (VM 110, 8 GB, 8 cores) and `win10` (VM 111, below), the same names the scripts, the build lock, the SSH aliases and the saved host keys use. `win11` builds and takes Store screenshots, and `win10` tests on Windows 10. The same script also runs `android` (VM 112), the shared Android emulator VM, documented in `/development/android-vm/README.md`. (They were called `windows-dev` and `windows10-test` until December 11, 2026.) They start on demand and are stopped after use. `vm/remote.sh` starts one with `qm` and opens an SSH tunnel through the server, so WSL always reaches it at the same loopback addresses: SSH `127.0.0.1:2229` (key-only, alias `win11` in `~/.ssh/config`) and RDP `127.0.0.1:3389`. The build bridge and `vm/app-test` need no setting: an open tunnel is how they tell the VM is up, and they connect to the same port. The guest's local account password is in `~/.secrets/windows-build-tools/test-vms/vm.env`, outside version control; SSH uses keys, not the password. Windows is unactivated, which is enough for building and testing.
+The test VMs run on the Proxmox server (ssh alias `proxmox`, logging in as root, which `qm` needs) as ordinary Proxmox VMs, `win11` (VM 110, 8 GB, 8 cores) and `win10` (VM 111, below), the same names the scripts, the build lock, the SSH aliases and the saved host keys use. `win11` builds and takes Store screenshots, and `win10` tests on Windows 10. The same script also runs `linux` (VM 113, the [Linux desktop test VM](#linux-desktop-test-vm) below) and `android` (VM 112), the shared Android emulator VM, documented in `/development/android-vm/README.md`. (They were called `windows-dev` and `windows10-test` until December 11, 2026.) They start on demand and are stopped after use. `vm/remote.sh` starts one with `qm` and opens an SSH tunnel through the server, so WSL always reaches it at the same loopback addresses: SSH `127.0.0.1:2229` (key-only, alias `win11` in `~/.ssh/config`) and RDP `127.0.0.1:3389`. The build bridge and `vm/app-test` need no setting: an open tunnel is how they tell the VM is up, and they connect to the same port. The guest's local account password is in `~/.secrets/windows-build-tools/test-vms/vm.env`, outside version control; SSH uses keys, not the password. Windows is unactivated, which is enough for building and testing.
 
 ```bash
 vm/remote.sh up        # refuses when the server is short of memory or disk
@@ -121,7 +121,7 @@ vm/remote.sh down      # clean guest shutdown, then the tunnel closes
 vm/remote.sh status    # VM state, the server's free memory and disk, the tunnel
 ```
 
-The guests sit on the server's private NAT bridge (`vmbr1`, 10.77.0.0/24) at fixed addresses set inside Windows, 10.77.0.110 and 10.77.0.111, since that bridge has no DHCP. Nothing is published on the server's public address: only the tunnel through the server's own SSH reaches them. `up` refuses when starting the VM would leave the server less than 4 GB of memory for its other guests (it had about 42 GB available with both test VMs stopped in December 2026), or when its image storage has less than 40 GB free. The tunnel closes by itself when the VM stops, whoever stopped it. These VMs, and `android`, are excluded from the server's nightly backup job (`pbs-guests`), so a broken guest is rebuilt, not restored; each keeps an `as-copied` Proxmox snapshot of its disk exactly as it arrived from the home server. That state predates the guest's fixed address and UTC clock setting, so after a rollback to it the tunnel cannot reach the guest until those are set again from the console; it is a last resort, not a restore point. Delete it with `qm delsnapshot <id> as-copied` once the copies have proved themselves, since it holds every block changed since.
+The guests sit on the server's private NAT bridge (`vmbr1`, 10.77.0.0/24) at fixed addresses set inside Windows, 10.77.0.110 and 10.77.0.111, since that bridge has no DHCP. Nothing is published on the server's public address: only the tunnel through the server's own SSH reaches them. `up` refuses when starting the VM would leave the server less than 4 GB of memory for its other guests (it had about 42 GB available with both test VMs stopped in December 2026), or when its image storage has less than 40 GB free. The tunnel closes by itself when the VM stops, whoever stopped it. These VMs, `linux` and `android` are excluded from the server's nightly backup job (`pbs-guests`), so a broken guest is rebuilt, not restored; each keeps an `as-copied` Proxmox snapshot of its disk exactly as it arrived from the home server. That state predates the guest's fixed address and UTC clock setting, so after a rollback to it the tunnel cannot reach the guest until those are set again from the console; it is a last resort, not a restore point. Delete it with `qm delsnapshot <id> as-copied` once the copies have proved themselves, since it holds every block changed since.
 
 History: until December 11, 2026 these guests ran as `dockurr/windows` containers on the home server, which had too little memory to spare (one VM barely fit, and captures waited hours for room) and ran from a spinning disk. The Proxmox VMs were made from byte-for-byte copies of those disks, then the home server's containers and disks were removed. On Proxmox, WSL 2 runs in `win11` with the server's default Windows CPU settings (`cpu: host` plus Proxmox's Hyper-V enlightenments and `hv-tlbflush`), and a Store capture takes about a third of the time it took there.
 
@@ -171,6 +171,22 @@ vm/remote.sh down win10
 ```
 
 The original install media was from May 2023 (build 19045.2965), and .NET 9 and later apps fail to start on that build ("Your Windows doesn't fully support CET"). The guest is now at build 19045.6456 (KB5066791, October 2025, the last public Windows 10 update); after a rebuild, run `vm/win10-update.sh` with the VM running and nothing else using it. It installs that update, checked against Microsoft's catalog digest, and reports the build it reached. That is the oldest build a patched user can have; later updates need a paid Extended Security Updates licence this guest cannot have. It takes about an hour, and does nothing once the guest is up to date.
+
+## Linux desktop test VM
+
+`linux` (VM 113, 8 GB, 6 cores, 64 GB disk that grows as it fills) runs Ubuntu 26.04 LTS with the GNOME desktop Ubuntu ships and KDE Plasma beside it, for testing desktop apps on a real Linux desktop: window behaviour, trays and notifications differ between the two. Both run on Wayland; pass `--ozone-platform=x11` to an Electron app to test it through XWayland. It signs in by itself, with no screen lock and no background package updates. KDE's `kde-config-gtk-style` is left out on purpose: it copies KDE's icons and fonts into GNOME. It sits at 10.77.0.113 on the same private bridge, and only the tunnel reaches it.
+
+```bash
+vm/remote.sh up linux
+vm/linux/desktop.sh kde      # or gnome; closes the apps open in the VM
+ssh linux                    # user ryan, key only, with passwordless sudo
+vm/remote.sh screendump linux out.ppm
+vm/remote.sh down linux
+```
+
+To use the desktop by hand, open the VM's console in the Proxmox web page. Start an app from SSH inside the desktop with `systemd-run --user <program>`. Throwaway sessions (`session-start`, `session-end`) work as for the Windows VMs. The password, needed only for a prompt on screen, is in `~/.secrets/windows-build-tools/test-vms/linux.env`.
+
+To rebuild it: create VM 113 with `qm` from Ubuntu's `server-cloudimg-amd64` image (checked against its `SHA256SUMS`) with the settings above, a `virtio` display, cloud-init user `ryan`, your public key, the fixed address and gateway 10.77.0.1; keep it excluded from `pbs-guests`; then run `ssh linux 'bash -s' < vm/linux/guest-setup.sh`, which is safe to re-run, and restart it.
 
 ## Exercising and capturing an app in a test VM
 
