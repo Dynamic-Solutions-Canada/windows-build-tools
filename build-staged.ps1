@@ -20,7 +20,7 @@ $code = 1
 $mutex = $null
 $mutexAcquired = $false
 # Older callers and fixtures default to build-only behavior for new policy fields.
-foreach ($field in @('dev', 'install', 'skip_build', 'dry_run', 'no_launch', 'store_identity_mode')) {
+foreach ($field in @('dev', 'install', 'skip_build', 'dry_run', 'no_launch', 'store_identity_mode', 'version_floor')) {
     if (-not $request.PSObject.Properties[$field]) { $request | Add-Member $field $false }
 }
 $result.dev = [bool]$request.dev
@@ -53,6 +53,10 @@ try {
         $baseline = [version]::new($version.Major, $version.Minor, $version.Build, [Math]::Max(0, $version.Revision))
         foreach ($old in $installed) {
             if ([version]$old.Version -gt $baseline) { $baseline = [version]$old.Version }
+        }
+        # A VM build passes the PC's installed version, which this machine cannot see.
+        if ($request.version_floor -and [version]$request.version_floor -gt $baseline) {
+            $baseline = [version]$request.version_floor
         }
         if ($baseline.Revision -ge 65535) { throw 'Dev revision exhausted; choose a new release version explicitly.' }
         $devVersion = [version]::new($baseline.Major, $baseline.Minor, $baseline.Build, $baseline.Revision + 1)

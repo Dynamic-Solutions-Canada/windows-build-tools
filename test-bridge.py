@@ -25,11 +25,16 @@ import sys
 import build_lock
 import build_output
 import host_platform
+import remote_install
 import stage_cleanup
 import staged_packages
+import stand_in_signing
 import vm_transport
 
 BRIDGE = Path(__file__).with_name('windows-build.py')
+
+# These run Windows PowerShell through WSL's interop, so other machines (the dev server) skip them.
+NEEDS_WSL = unittest.skipUnless(shutil.which('pwsh.exe'), 'needs WSL with Windows PowerShell 7')
 
 
 class HostPlatformTests(unittest.TestCase):
@@ -243,6 +248,7 @@ date() { local now=$(( $(cat "$CLOCK") + 60 )); echo "$now" > "$CLOCK"; echo "$n
         self.assertNotIn('shutdown', log)
 
 
+@NEEDS_WSL
 class AppTestPackageTests(unittest.TestCase):
     """install-package.ps1 and remove-packages.ps1 against fake package cmdlets, in the host's pwsh.exe.
 
@@ -402,6 +408,7 @@ New-Fake 'Microsoft.DesktopAppInstaller_1.27.0.0_x64__8wekyb3d8bbwe' @('{framewo
             self.assertFalse(record.exists())
 
 
+@NEEDS_WSL
 class AppTestLanguageNeutralTests(unittest.TestCase):
     """The app-test helpers work in any guest display language, in the host's Windows PowerShell 5.1,
     which the guests run. Nothing here opens a window, takes focus or changes the host's settings:
@@ -772,6 +779,111 @@ class VmTransportChoiceTests(unittest.TestCase):
             run.assert_called_once()
 
 
+class StandInSigningTests(unittest.TestCase):
+    """A VM build is signed with a throwaway key, then here with the real one (stand_in_signing.py)."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory(prefix='windows-bridge-stand-in-')
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        # The "real" key is a fixture made the same way: no test opens the shared dev keys.
+        seed = self.root / 'seed.pem'
+        subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', str(self.root / 'seed.key'),
+                        '-out', str(seed), '-days', '2', '-subj', '/CN=C21E6CEF-TEST'], check=True, capture_output=True)
+        der = subprocess.run(['openssl', 'x509', '-in', str(seed), '-outform', 'DER'], check=True, capture_output=True).stdout
+        self.pfx, self.password_file = self.root / 'real.pfx', self.root / 'real.password'
+        self.password_file.write_text(stand_in_signing.create_stand_in(der, self.pfx) + '\n')
+        self.certificate = stand_in_signing.public_certificate(self.pfx, self.password_file)
+
+    def test_a_stand_in_has_the_real_subject_but_another_key(self):
+        target, password_file = self.root / 'new/stand-in.pfx', self.root / 'stand-in.password'
+        password_file.write_text(stand_in_signing.create_stand_in(self.certificate, target))
+        stand_in = stand_in_signing.public_certificate(target, password_file)
+        self.assertEqual(stand_in_signing._common_name(stand_in), 'C21E6CEF-TEST')
+        self.assertNotEqual(stand_in, self.certificate)
+
+    def test_only_the_staged_manifest_stops_signing_embedded_executables(self):
+        (self.root / 'windows-build.json').write_text(json.dumps({'project': 'A', 'sign_embedded_executables': True}))
+        with contextlib.redirect_stdout(io.StringIO()):
+            stand_in_signing.skip_embedded_signing(self.root)
+        self.assertEqual(json.loads((self.root / 'windows-build.json').read_text()),
+                         {'project': 'A', 'sign_embedded_executables': False})
+
+    def test_a_package_that_cannot_be_signed_is_removed_and_the_build_fails(self):
+        output = self.root / 'output'
+        (output / 'artifacts').mkdir(parents=True)
+        (output / 'artifacts/App.msix').write_text('not a package')
+        (output / 'result.json').write_text(json.dumps({'success': True, 'dev': True, 'platform': 'x64'}))
+        signing = {'pfx': self.pfx, 'password_file': self.password_file, 'certificate': self.certificate}
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(vm_transport._apply_real_signature(output, signing, 0), 1)
+        self.assertFalse((output / 'artifacts/App.msix').exists())
+        self.assertFalse(json.loads((output / 'result.json').read_text())['success'])
+
+    def test_a_failed_build_keeps_no_stand_in_signed_package(self):
+        output = self.root / 'output'
+        (output / 'artifacts').mkdir(parents=True)
+        (output / 'artifacts/App.msix').write_text('stand-in signed')
+        self.assertEqual(vm_transport._apply_real_signature(output, {}, 9), 9)
+        self.assertFalse((output / 'artifacts/App.msix').exists())
+
+
+class DevVersionTests(unittest.TestCase):
+    """A VM build numbers itself after the PC's installed version or the newest kept build."""
+
+    def floor(self, installed, kept):
+        with tempfile.TemporaryDirectory(prefix='windows-bridge-version-') as directory:
+            repo = Path(directory)
+            (repo / 'Directory.Build.props').write_text('<Project><PropertyGroup><Version>1.2.3</Version></PropertyGroup></Project>')
+            for index, version in enumerate(kept):
+                folder = build_output.builds_root(repo) / f'2026122{index}T120000Z-{index:08x}'
+                folder.mkdir(parents=True)
+                (folder / 'result.json').write_text(json.dumps(
+                    {'success': True, 'dev': True, 'platform': 'x64', 'version': version}))
+            return vm_transport._version_floor(repo, 'Directory.Build.props', installed)
+
+    def test_the_newer_of_the_pc_and_the_kept_builds_wins(self):
+        self.assertEqual(self.floor('1.2.3.4', ['1.2.3.9', '1.2.3.10']), '1.2.3.10')
+        self.assertEqual(self.floor('1.2.3.12', ['1.2.3.10']), '1.2.3.12')
+
+    def test_kept_builds_of_another_release_do_not_count(self):
+        self.assertIsNone(self.floor(None, ['1.9.0.4']))
+
+
+class RemoteInstallTests(unittest.TestCase):
+    """What the PC reports over SSH, and that reinstalling needs no VM."""
+
+    def describe(self, stdout, code=0):
+        with mock.patch.object(vm_transport, '_pwsh', return_value=subprocess.CompletedProcess([], code, stdout, '')):
+            return remote_install.describe_host('pc', 'App')
+
+    def test_reads_the_architecture_and_newest_installed_version(self):
+        self.assertEqual(self.describe('X64\r\n1.2.3.9\r\n1.2.3.10\r\n'), ('x64', '1.2.3.10'))
+        self.assertEqual(self.describe('X64\r\n'), ('x64', None))
+
+    def test_a_pc_that_does_not_answer_is_none(self):
+        self.assertIsNone(self.describe('', code=255))
+
+    def test_skip_build_goes_to_the_pc_without_a_vm(self):
+        spec = importlib.util.spec_from_file_location('windows_build', BRIDGE)
+        bridge = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(bridge)
+        with tempfile.TemporaryDirectory(prefix='windows-bridge-choice-') as directory:
+            repo = Path(directory)
+            for name in ('App.csproj', 'package.ps1'):
+                (repo / name).write_text('')
+            (repo / 'windows-build.json').write_text(json.dumps({'project': 'App.csproj', 'package_script': 'package.ps1'}))
+            argv = ['windows-build.py', '--repo', str(repo), '--install', '--skip-build']
+            env = {key: value for key, value in os.environ.items() if not key.startswith('WINDOWS_BUILD_')}
+            with mock.patch.object(sys, 'argv', argv), mock.patch.dict(os.environ, env, clear=True), \
+                    mock.patch.object(bridge.shutil, 'which', return_value=None), \
+                    mock.patch.object(bridge.vm_transport, 'run') as run, \
+                    mock.patch.object(bridge.remote_install, 'install_previous', return_value=0) as install:
+                self.assertEqual(bridge.main(), 0)
+            install.assert_called_once()
+            run.assert_not_called()
+
+
 class SnapshotSourceTests(unittest.TestCase):
     """snapshot_source copies the working tree but never agent folders or nested worktrees."""
 
@@ -799,6 +911,7 @@ class SnapshotSourceTests(unittest.TestCase):
             self.assertTrue((repo / '.worktrees/feature/App/App.cs').is_file())
 
 
+@NEEDS_WSL
 class BridgeTests(unittest.TestCase):
     """Check the OS boundary and cleanup policy with lightweight Windows fixtures."""
 

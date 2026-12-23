@@ -12,6 +12,7 @@ import tempfile
 import build_lock
 import build_output
 import host_platform
+import remote_install
 import stage_cleanup
 import staged_packages
 import vm_transport
@@ -144,7 +145,7 @@ def parse_arguments():
     parser.add_argument('--no-launch', action='store_true', help='Install without starting the app')
     parser.add_argument('--vm', action='store_true',
                         help='Build in the win11 VM even when this machine has host build tools '
-                             '(WINDOWS_BUILD_VM does the same); --build-only and --no-sign only')
+                             '(WINDOWS_BUILD_VM does the same); installs go to WINDOWS_INSTALL_HOST over SSH')
     parser.add_argument('--no-wait', action='store_true',
                         help='Fail at once instead of queueing behind another run on the same Windows host')
     args = parser.parse_args()
@@ -175,8 +176,8 @@ def delegate_container():
     host_repo = os.environ.get('WINDOWS_BUILD_REPO')
     host_tools = os.environ.get('WINDOWS_BUILD_HOST_TOOLS', '/development/windows-build-tools')
     if not host or not host_repo:
-        raise FileNotFoundError('Run from WSL with Windows PowerShell 7, set WINDOWS_BUILD_VM=win11 for the local VM, '
-                                'or configure WINDOWS_BUILD_HOST and WINDOWS_BUILD_REPO for a container')
+        raise FileNotFoundError('No Windows build host: start the build VM (/development/windows-build-tools/vm/remote.sh up), '
+                                'run from WSL with Windows PowerShell 7, or configure WINDOWS_BUILD_HOST and WINDOWS_BUILD_REPO for a container')
     remote_args = ['wsl.exe', '-d', 'Ubuntu', '--exec', 'python3',
                    host_tools + '/windows-build.py', '--repo', host_repo]
     remote_args += sys.argv[1:]
@@ -191,6 +192,25 @@ def delegate_container():
 
 
 INTEROP_TIMEOUT_MARKERS = ('UtilAcceptVsock', 'accept4 failed 110')
+
+
+def build_in_vm(args, repo, config, signing_key):
+    """Run the VM transport, with the real signing key's location for a signed build.
+
+    Only the shared dev keys are supported, because the package is signed on this side from their
+    private files. Missing key material fails here, before the VM does any work.
+    """
+    scripts_dir = Path(__file__).parent
+    signing = None
+    if not (args.build_only or args.no_sign):
+        if config.get('signing') != 'shared-dev':
+            raise ValueError('A signed VM build needs "signing": "shared-dev" in windows-build.json')
+        read_shared_dev_password(signing_key)
+        pfx = scripts_dir / 'signing' / f'{signing_key}.pfx'
+        if not pfx.is_file():
+            raise FileNotFoundError(f'Dev signing key missing: {pfx}')
+        signing = {'pfx': pfx, 'password_file': SHARED_DEV_PASSWORD_DIR / f'{signing_key}.password'}
+    return vm_transport.run(args, repo, config, snapshot_source, scripts_dir, signing)
 
 
 def windows_temp_path(powershell):
@@ -236,8 +256,11 @@ def main():
         # Optional: only signed builds read it, and compile-only repos need not name one.
         certificate_source = repo / config['certificate'] if 'certificate' in config else None
     # An explicit request for the VM (--vm or WINDOWS_BUILD_VM) wins over host build tools.
+    # Reinstalling a finished package needs neither the VM nor local Windows, only the PC.
+    if args.skip_build and (args.vm or shutil.which('pwsh.exe') is None) and not os.environ.get('WINDOWS_BUILD_REPO'):
+        return remote_install.install_previous(args, repo, config, Path(__file__).parent)
     if vm_transport.forced_vm_host(args.vm):
-        return vm_transport.run(args, repo, config, snapshot_source, Path(__file__).parent)
+        return build_in_vm(args, repo, config, signing_key)
     # Match the projects' GitHub Actions pwsh runtime. PowerShell 5.1's ANSI
     # defaults corrupt UTF-8 scripts and manifests even when source bytes match.
     powershell = shutil.which('pwsh.exe')
@@ -245,7 +268,7 @@ def main():
         # No host PowerShell 7: build in a running win11 VM, otherwise fall back to the
         # container-to-host SSH delegation.
         if vm_transport.vm_host():
-            return vm_transport.run(args, repo, config, snapshot_source, Path(__file__).parent)
+            return build_in_vm(args, repo, config, signing_key)
         return delegate_container()
     if (not args.skip_build and not args.build_only and not args.no_sign
             and (certificate_source is None or not certificate_source.is_file())):

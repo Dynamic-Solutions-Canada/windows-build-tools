@@ -72,6 +72,12 @@ def latest_dev_package(repo, platform, store_identity=False):
     raise FileNotFoundError('No successful dev package for this platform; run npm run build:desktop first')
 
 
+def dev_versions(repo):
+    """Versions of the successful dev builds still kept for `repo`, in no particular order."""
+    results = (_read_result(path.parent) for path in builds_root(repo).glob('*/result.json'))
+    return [result['version'] for result in results if _reusable_key(result) and result.get('version')]
+
+
 def _protected_builds(builds, keep, now):
     """The subset of `builds` (newest first) that pruning must keep.
 

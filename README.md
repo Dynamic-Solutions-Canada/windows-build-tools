@@ -1,6 +1,6 @@
-# Windows desktop development from WSL
+# Windows desktop development from Linux
 
-Run these commands from the repository root in Ubuntu WSL:
+Run these commands from the repository root, on the dev server or in WSL. The dev server has no Windows of its own: it builds in the `win11` VM and installs on the PC over SSH (see "Building in the VM").
 
 | Command | Result |
 | --- | --- |
@@ -18,7 +18,7 @@ modes that use them.
 
 The platform defaults to the Windows build host's own architecture: x64 or ARM64.
 Local builds use the WSL distro's architecture, which always matches its Windows
-host, and VM builds ask the guest for its OS architecture. The bridge prints the
+host. Signed VM builds use the architecture of the PC they are for, and other VM builds the guest's. The bridge prints the
 platform it chose. Pass `-- --platform x64` or `-- --platform ARM64` to override it,
 for example to build for another PC; apps should not record which architecture a
 given PC has. Packaging defaults to Release;
@@ -145,7 +145,11 @@ Both guests' disks are qcow2 files that grow as Windows writes and shrink only w
 
 ### Building in the VM
 
-When `pwsh.exe` is not on the WSL path and the `win11` VM is running, or whenever the build is asked for the VM explicitly, `vm_transport.py` snapshots the source here, streams it into the guest user's `%TEMP%\WindowsAppBuilds`, runs the same `build-staged.ps1`, copies logs and artifacts back to `.artifacts/windows-build/<build-id>/`, then removes the guest stage. The guest toolchain (PowerShell 7, the .NET SDK band from `global.json`, Visual Studio Build Tools with the C++ workload, ARM64 tools, the UWP build tools and the Windows SDK) is installed by the re-runnable `vm/guest-toolchain.ps1`; see its header for the two commands. To build in the VM on a machine that also has host build tools, pass `--vm` (the VM must be running) or set `WINDOWS_BUILD_VM` to the guest's SSH destination; either one overrides the host tools. It supports `--build-only` and `--no-sign` only: signed builds and installs would need the private dev signing key inside the guest, which is not authorized.
+When `pwsh.exe` is not on the WSL path and the `win11` VM is running, or whenever the build is asked for the VM explicitly, `vm_transport.py` snapshots the source here, streams it into the guest user's `%TEMP%\WindowsAppBuilds`, runs the same `build-staged.ps1`, copies logs and artifacts back to `.artifacts/windows-build/<build-id>/`, then removes the guest stage. The guest toolchain (PowerShell 7, the .NET SDK band from `global.json`, Visual Studio Build Tools with the C++ workload, ARM64 tools, the UWP build tools and the Windows SDK) is installed by the re-runnable `vm/guest-toolchain.ps1`; see its header for the two commands. To build in the VM on a machine that also has host build tools, pass `--vm` (the VM must be running) or set `WINDOWS_BUILD_VM` to the guest's SSH destination; either one overrides the host tools. The VM is never started automatically: run `vm/remote.sh up` first and `vm/remote.sh down` after.
+
+**Signed builds** never send the private dev signing key to the VM. `stand_in_signing.py` makes a throwaway key with the same subject for each build, so the package gets the right publisher, and then replaces its signature here with the real one using `osslsigncode` (which this machine needs, with `openssl`). It checks who signed the result. A package that cannot be signed is deleted and the build fails. Only `"signing": "shared-dev"` apps are supported. Executables inside the package stay unsigned in these builds, even with `sign_embedded_executables`, because a signature inside a package cannot be replaced afterwards; Windows may therefore forget Little Launcher's tray icon position after a dev update.
+
+**Installs** (`remote_install.py`) copy the finished package to the PC, `ssh windows` unless `WINDOWS_INSTALL_HOST` names another host, and run the same installer there. The PC needs PowerShell 7, OpenSSH and a signed-in desktop, but no build tools. `--skip-build` needs no VM. The dev version follows the version installed on the PC or the newest kept build of the same release, whichever is higher. An install stops before building when the PC does not answer; a `--dev` build carries on and says so.
 
 ### Clock
 
@@ -294,7 +298,7 @@ The repository's old private keys remain untouched as recovery inputs; they are
 not selected by these npm commands. The key's password is never written in source:
 fresh signed builds read it from `~/.secrets/windows-build-tools/signing/windows-apps-dev.password`
 (mode 600, directory mode 700) and stop with a clear message if it is missing.
-Compile-only, unsigned and `--skip-build` runs do not need it. Store packages stay unsigned and Microsoft signs
+Compile-only, unsigned and `--skip-build` runs do not need it. VM builds use the key on this side only (see "Building in the VM"). Store packages stay unsigned and Microsoft signs
 them on ingestion. Changing signing policy does not authorize a Store submission.
 
 ## Testing an update over a Store installation

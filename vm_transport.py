@@ -4,13 +4,14 @@ The VM has no view of the WSL checkout, so this transport snapshots the source o
 the Linux side, streams it into the VM user's TEMP/WindowsAppBuilds, runs the same
 build-staged.ps1 there, copies logs and artifacts back, and removes the VM stage.
 
-Only unsigned work is supported (compile-only and --no-sign packaging). Signed
-builds and installation would need the private dev signing key inside the VM and
-a signed-in desktop session; both stay out of scope until explicitly authorized.
+Signed builds use a throwaway stand-in key in the VM and are signed with the real key on this
+side (stand_in_signing.py), so the private key never enters the VM. Installs run on the PC over
+SSH (remote_install.py), never in the build VM.
 """
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -18,9 +19,12 @@ import tarfile
 import tempfile
 import uuid
 
+import build_output
 import staged_packages
+import stand_in_signing
 
-SSH_OPTIONS = ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10']
+# LogLevel hides OpenSSH's post-quantum notice, which Windows' OpenSSH triggers on every call.
+SSH_OPTIONS = ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '-o', 'LogLevel=ERROR']
 RETURNED_FILES = ('build.log', 'console.log', 'result.json')
 
 
@@ -164,17 +168,79 @@ def _stop_remote_tree(host, remote_stage):
     return result.returncode == 0
 
 
-def run(args, repo, config, snapshot_source, scripts_dir):
-    """Build in the VM and return the build's exit code.
+def _version_floor(repo, version_file, installed):
+    """The highest version the next dev build must exceed, or None when nothing sets one.
+
+    The VM never has the app installed, so build-staged.ps1 cannot see the last dev version itself.
+    It is the PC's installed version or a kept build of the same release here, whichever is newer.
+    """
+    import remote_install
+    release = re.search(r'<Version>\s*([\d.]+)\s*</Version>', (repo / version_file).read_text(encoding='utf-8-sig'))
+    versions = [installed] if installed else []
+    if release:
+        prefix = remote_install.version_key(release.group(1))[:3]
+        versions += [version for version in build_output.dev_versions(repo)
+                     if remote_install.version_key(version)[:3] == prefix]
+    return max(versions, key=remote_install.version_key, default=None)
+
+
+def _apply_real_signature(output, signing, code):
+    """Give every returned package the real signature and return the build's final exit code.
+
+    A package that cannot be signed is deleted and the build is recorded as failed, so --skip-build
+    never picks up a package that carries only the stand-in's signature.
+    """
+    packages = stand_in_signing.packages_under(output / 'artifacts', output / STAGED_PACKAGES)
+    try:
+        if code != 0:
+            return code
+        for package in packages:
+            stand_in_signing.resign(package, signing['pfx'], signing['password_file'], signing['certificate'])
+        (output / 'artifacts' / 'signing.cer').write_bytes(signing['certificate'])
+        print('Signed with the dev key on this machine.', flush=True)
+        packages = []
+        return 0
+    except Exception as error:
+        print(f'Signing failed: {error}', file=sys.stderr)
+        result_file = output / 'result.json'
+        result = json.loads(result_file.read_text(encoding='utf-8-sig'))
+        result.update(success=False, error=f'Signing failed: {error}')
+        result_file.write_text(json.dumps(result), encoding='utf-8')
+        return 1
+    finally:
+        for package in packages:
+            package.unlink(missing_ok=True)
+
+
+def run(args, repo, config, snapshot_source, scripts_dir, signing=None):
+    """Build in the VM, then sign and install when asked; return the exit code.
+
+    signing: for a signed build, the real key's "pfx" and "password_file" on this machine. It is
+    None for compile-only and unsigned builds.
 
     args: parsed bridge arguments; repo: resolved WSL checkout; config: validated
     windows-build.json; snapshot_source: the bridge's source copier; scripts_dir:
     directory holding build-staged.ps1 and install-staged.ps1.
     """
     host = vm_host()
-    if args.install or args.dev or args.skip_build or not (args.build_only or args.no_sign):
-        raise RuntimeError('The win11 VM transport supports only --build-only and --no-sign builds; '
-                           'signed builds and installs need the dev signing key in the VM, which is not authorized')
+    version_floor = None
+    if signing is not None:
+        import remote_install
+        stand_in_signing.require_tools()
+        signing = dict(signing, certificate=stand_in_signing.public_certificate(signing['pfx'], signing['password_file']))
+        # The PC's version and architecture decide this build, not the VM's.
+        pc = remote_install.install_host()
+        described = remote_install.describe_host(pc, config['dev_identity']) if args.dev or args.install else None
+        if described is None and args.install:
+            raise RuntimeError(f'The PC ({pc}) does not answer over SSH, so this build could not be installed')
+        if described:
+            if args.platform is None:
+                args.platform = described[0]
+                print(f'Platform: {args.platform} ({pc}; pass --platform to override)', flush=True)
+        elif args.dev:
+            print(f'The PC ({pc}) does not answer; numbering this dev build from earlier builds only', flush=True)
+        if args.dev or args.install:
+            version_floor = _version_floor(repo, config['version_file'], described[1] if described else None)
 
     # Queue behind other runs on this VM only; local Windows builds use their own lock.
     import build_lock
@@ -185,7 +251,6 @@ def run(args, repo, config, snapshot_source, scripts_dir):
         print(f'Platform: {args.platform} ({host}; pass --platform to override)', flush=True)
 
     # This run's folder; older runs beyond the retention in build_output.py go now.
-    import build_output
     output = build_output.create_build_output(repo)
     remote_stage = _remote_stage(host, repo.name)
     code = 1
@@ -201,10 +266,16 @@ def run(args, repo, config, snapshot_source, scripts_dir):
             for name in ('build-staged.ps1', 'install-staged.ps1'):
                 (local_stage / name).write_bytes((scripts_dir / name).read_bytes())
             request = dict(config, platform=args.platform, configuration=args.configuration,
-                           build_only=args.build_only, no_sign=args.no_sign, dev=False, install=False,
-                           skip_build=False, dry_run=False, no_launch=False, store_identity_mode=False)
-            # Unsigned builds never open the key, so its password stays on this side.
+                           build_only=args.build_only, no_sign=args.no_sign, dev=args.dev or args.install,
+                           install=False, skip_build=False, dry_run=False, no_launch=False,
+                           store_identity_mode=args.store_identity, version_floor=version_floor)
+            # The real key and its password stay on this side; the VM only ever gets a stand-in.
             request.pop('certificate_password', None)
+            if signing is not None:
+                staged_source = local_stage / 'source'
+                request['certificate_password'] = stand_in_signing.create_stand_in(
+                    signing['certificate'], staged_source / config['certificate'])
+                stand_in_signing.skip_embedded_signing(staged_source)
             (local_stage / 'request.json').write_text(json.dumps(request), encoding='ascii')
             print(f'Staging {repo.name} in {host}:{remote_stage}', flush=True)
             _upload(host, local_stage, remote_stage)
@@ -230,6 +301,8 @@ def run(args, repo, config, snapshot_source, scripts_dir):
         # Phase 3: return results, then remove the VM stage unless a build may still run.
         try:
             _download(host, remote_stage, output)
+            if signing is not None:
+                code = _apply_real_signature(output, signing, code)
             _merge_packages(output, repo, succeeded=code == 0)
         finally:
             if cleanup_allowed:
@@ -237,4 +310,7 @@ def run(args, repo, config, snapshot_source, scripts_dir):
             else:
                 print(f'Build may still be running; VM stage preserved: {remote_stage}', file=sys.stderr)
             print(f'Results: {output}', flush=True)
+
+    if code == 0 and args.install:
+        code = remote_install.install(args, repo, config, scripts_dir, output)
     return code
