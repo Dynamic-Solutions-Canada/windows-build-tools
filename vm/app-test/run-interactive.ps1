@@ -50,11 +50,13 @@ Register-ScheduledTask -TaskName $name -Action $action -Principal $principal | O
 
 try {
     Start-ScheduledTask -TaskName $name
-    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    # A stopwatch, not Get-Date: a capture session pins the guest's clock (pin-clock.ps1), and a jump
+    # to the pinned time after a restart made a clock deadline expire at once.
+    $elapsed = [Diagnostics.Stopwatch]::StartNew()
     do {
         Start-Sleep -Seconds 1
         $state = (Get-ScheduledTask -TaskName $name).State
-    } while ($state -eq 'Running' -and (Get-Date) -lt $deadline)
+    } while ($state -eq 'Running' -and $elapsed.Elapsed.TotalSeconds -lt $TimeoutSeconds)
 
     if ($state -eq 'Running') {
         Stop-ScheduledTask -TaskName $name
