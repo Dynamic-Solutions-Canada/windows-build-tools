@@ -83,7 +83,7 @@ if ($request.dry_run) {
         $completion = Join-Path $Stage 'interactive-result.json'
         $runner = Join-Path $Stage 'interactive-install.ps1'
         @'
-param([string]$Stage)
+$Stage = $PSScriptRoot
 $ErrorActionPreference = 'Stop'
 $completion = Join-Path $Stage 'interactive-result.json'
 try {
@@ -94,7 +94,9 @@ try {
     exit 1
 }
 '@ | Set-Content $runner
-        $command = '"' + (Get-Process -Id $PID).Path + '" -NoProfile -File "' + $runner + '" -Stage "' + $Stage + '"'
+        # schtasks refuses a command over 261 characters, so the stage path appears in it only once:
+        # the runner lies in the stage and finds it from its own location.
+        $command = '"' + (Get-Process -Id $PID).Path + '" -NoProfile -File "' + $runner + '"'
         & schtasks.exe /create /tn $taskName /tr $command /sc once /st 23:59 /it /f | Out-Null
         if ($LASTEXITCODE -ne 0) { throw 'Could not create interactive installation task.' }
         try {
