@@ -5,7 +5,7 @@
 # rebuilt VM matches; bump them deliberately (the .NET band must satisfy each repo's global.json).
 param(
     [string]$PowerShellVersion = '7.6.9',
-    [string]$DotnetSdkVersion = '10.0.403'
+    [string]$DotnetSdkVersion = '10.0.405'
 )
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
