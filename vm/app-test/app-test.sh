@@ -2,6 +2,9 @@
 # Host helpers for exercising an installed app in a test VM (win10 or win11) and
 # capturing it, without touching the Windows host's own desktop. Source this file, then:
 #   app_test_use win10        # or: app_test_use win11 (the build VM; app_test_lock first, app_test_unlock after)
+#   app_test_use win11-copy   # a temporary copy of win11 instead, when win11 is busy: app_test_lock then
+#                             # takes a free one and names it, vm/remote.sh session-start <name> creates
+#                             # it, and session-end or app_test_unlock deletes it
 #   app_test_put local.ps1    # copy into C:\apptest\ in the guest (claims C:\apptest for this repo)
 #   app_test_put_runtime               # Windows App Runtime MSIX files from the NuGet cache, if the guest lacks them
 #   app_test_run "& C:\\apptest\\install-package.ps1 -Msix C:\\apptest\\App.msix"   # one line in the desktop session
@@ -21,17 +24,32 @@
 # ends the session and releases the folder.
 
 app_test_use() {
-    case "$1" in
-        win10) APP_TEST_PORT=2230; APP_TEST_VM=win10; APP_TEST_KNOWN=$HOME/.ssh/known_hosts_win10 ;;
-        win11) APP_TEST_PORT=2229; APP_TEST_VM=win11; APP_TEST_KNOWN=$HOME/.ssh/known_hosts_win11 ;;
-        *) echo "app_test_use: win10 or win11" >&2; return 1 ;;
-    esac
-    APP_TEST_OPTS=(-o BatchMode=yes -o StrictHostKeyChecking=accept-new -o "UserKnownHostsFile=$APP_TEST_KNOWN"
-                   -o IdentitiesOnly=yes -o LogLevel=ERROR -i "$HOME/.ssh/id_ed25519")
-    APP_TEST_USER=$(grep -oP '^USERNAME=\K.*' "$HOME/.secrets/windows-build-tools/test-vms/vm.env")
+    local vm="$1" copy
     # Who this run is, for the C:\apptest owner record; letters, digits, dot, dash and underscore only.
     APP_TEST_OWNER="${APP_TEST_OWNER:-$(basename "$(git rev-parse --show-toplevel 2>/dev/null || pwd)")}"
     APP_TEST_OWNER="${APP_TEST_OWNER//[^A-Za-z0-9._-]/_}"
+    # "win11-copy" is the copy this run already holds, so later shells need not know its number.
+    if [[ "$vm" == win11-copy ]]; then
+        for copy in win11-copy1 win11-copy2; do
+            [[ -z "$(_app_test_copy_holder "$copy")" ]] || vm=$copy
+        done
+    fi
+    APP_TEST_HOST_KEY=()
+    case "$vm" in
+        win10) APP_TEST_PORT=2230; APP_TEST_VM=win10; APP_TEST_KNOWN=$HOME/.ssh/known_hosts_win10 ;;
+        win11) APP_TEST_PORT=2229; APP_TEST_VM=win11; APP_TEST_KNOWN=$HOME/.ssh/known_hosts_win11 ;;
+        win11-copy) APP_TEST_PORT=; APP_TEST_VM=win11-copy; APP_TEST_KNOWN=$HOME/.ssh/known_hosts_win11 ;;
+        win11-copy1) APP_TEST_PORT=2241; APP_TEST_VM=win11-copy1; APP_TEST_KNOWN=$HOME/.ssh/known_hosts_win11 ;;
+        win11-copy2) APP_TEST_PORT=2242; APP_TEST_VM=win11-copy2; APP_TEST_KNOWN=$HOME/.ssh/known_hosts_win11 ;;
+        *) echo "app_test_use: win10, win11 or win11-copy" >&2; return 1 ;;
+    esac
+    # A copy has win11's own host key, so it is checked against the one saved for win11.
+    if [[ "$vm" == win11-copy* ]]; then
+        APP_TEST_HOST_KEY=(-o 'HostKeyAlias=[127.0.0.1]:2229')
+    fi
+    APP_TEST_OPTS=(-o BatchMode=yes -o StrictHostKeyChecking=accept-new -o "UserKnownHostsFile=$APP_TEST_KNOWN"
+                   -o IdentitiesOnly=yes -o LogLevel=ERROR -i "$HOME/.ssh/id_ed25519" "${APP_TEST_HOST_KEY[@]}")
+    APP_TEST_USER=$(grep -oP '^USERNAME=\K.*' "$HOME/.secrets/windows-build-tools/test-vms/vm.env")
 }
 
 app_test_ssh() { ssh "${APP_TEST_OPTS[@]}" -p "$APP_TEST_PORT" "$APP_TEST_USER@127.0.0.1" "$@"; }
@@ -143,7 +161,7 @@ app_test_clean() {
 # documentation; delete it to undo. Needs app_test_lock, since it restarts the shared build VM.
 app_test_effects() {
     local values
-    if [[ "$APP_TEST_VM" != win11 ]]; then
+    if [[ "$APP_TEST_VM" != win11* ]]; then
         echo "app_test_effects: win11 only (app_test_use win11); Windows 10 has no rounded corners or Mica" >&2
         return 1
     fi
@@ -181,7 +199,7 @@ app_test_clock() {
 app_test_language() {
     local script
     script="$(dirname "${BASH_SOURCE[0]}")/guest-language.ps1"
-    if [[ "$APP_TEST_VM" != win11 ]]; then
+    if [[ "$APP_TEST_VM" != win11* ]]; then
         echo "app_test_language: win11 only (app_test_use win11); only it has the language packs" >&2
         return 1
     fi
@@ -275,9 +293,17 @@ _app_test_guest_arch() {
 # Hold win11's build lock (the same one vm_transport.py takes), so no build runs against a guest
 # that is half-configured for testing. Waits while a build holds it. The holder runs in its own
 # session and outlives the calling shell (agent shells exit after every command): it lasts until
-# app_test_unlock, from any shell, or until APP_TEST_LOCK_MINUTES (default 60) have passed.
+# app_test_unlock, from any shell, or until APP_TEST_LOCK_MINUTES (default 60) have passed. A request
+# whose shell is stopped while it still waits is dropped.
+# After app_test_use win11-copy it takes a free copy instead, switches this shell to it, and holds it
+# for APP_TEST_LOCK_MINUTES (default 180); the copy is deleted then or at app_test_unlock.
 app_test_lock() {
-    local tools minutes log
+    # Read here: in the background command below it would be that command's own number.
+    local tools minutes log hinted="" shell=$BASHPID
+    if [[ "${APP_TEST_VM:-}" == win11-copy* ]]; then
+        _app_test_lock_copy
+        return
+    fi
     tools="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
     minutes="${APP_TEST_LOCK_MINUTES:-60}"
     # Each request gets its own holder log: a shared one was emptied by every new request, so a
@@ -294,11 +320,13 @@ import build_lock
 minutes = int(sys.argv[2])
 end = time.localtime(time.time() + minutes * 60)
 expires = time.strftime('%Y-%m-%d ', end) + time.strftime('%I:%M', end).lstrip('0') + (' a.m. ' if end.tm_hour < 12 else ' p.m. ') + time.strftime('%Z', end)
+lock_taken = build_lock.quit_with_requester(int(sys.argv[3]))
 held = build_lock.acquire('vm-win11', f'app-test, held until {expires}')
+lock_taken()
 print(f'app-test: holding the vm-win11 build lock until {expires}', flush=True)
 time.sleep(minutes * 60)
 print(f'app-test: time limit of {minutes} min reached; released the vm-win11 build lock', flush=True)
-" "$tools" "$minutes" >"$log" 2>&1 < /dev/null &
+" "$tools" "$minutes" "$shell" >"$log" 2>&1 < /dev/null &
     # setsid forks, so $! is not the holder; follow its log instead. While a build holds the lock,
     # build_lock prints "Waiting for ..." there and this keeps waiting.
     until grep -q "^app-test: holding" "$log" 2>/dev/null; do
@@ -307,9 +335,49 @@ print(f'app-test: time limit of {minutes} min reached; released the vm-win11 bui
             cat "$log" >&2
             return 1
         fi
+        # Say so while waiting; a caller used to see nothing until the lock was free.
+        if [[ -z "$hinted" ]] && grep -q "^Waiting" "$log" 2>/dev/null; then
+            hinted=1
+            cat "$log" >&2
+            echo "app-test: to test now instead of waiting, stop this and run: app_test_use win11-copy && app_test_lock (a temporary copy of win11)" >&2
+        fi
         sleep 1
     done
     cat "$log"
+}
+
+# app_test_lock for a temporary copy (vm_copies.py hold), waiting while both are in use.
+_app_test_lock_copy() {
+    local tools log dir copy said="" waiting shell=$BASHPID
+    tools="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+    copy="$(_app_test_lock_holder)"
+    if [[ -n "$copy" ]]; then
+        echo "app-test: '$APP_TEST_OWNER' already holds $APP_TEST_VM (pid $copy)"
+        echo "app-test: if another session in this folder took it, leave it alone: set APP_TEST_OWNER to a name of your own, then app_test_use win11-copy and app_test_lock" >&2
+        return 0
+    fi
+    dir="$(dirname "$(_app_test_lock_file)")"
+    mkdir -p "$dir"
+    find "$dir" -maxdepth 1 -name 'win11-copy.holder.*.log' -mtime +1 -delete 2>/dev/null
+    log="$(mktemp "$dir/win11-copy.holder.XXXXXX.log")"
+    setsid python3 "$tools/vm_copies.py" hold "${APP_TEST_LOCK_MINUTES:-180}" "$APP_TEST_OWNER" "$shell" >"$log" 2>&1 </dev/null &
+    until grep -q "^app-test: holding" "$log" 2>/dev/null; do
+        if grep -q "Traceback\|Error" "$log" 2>/dev/null; then
+            echo "app_test_lock: the lock holder failed:" >&2
+            cat "$log" >&2
+            return 1
+        fi
+        # Say why it waits, once for each reason.
+        waiting="$(grep '^Waiting' "$log" 2>/dev/null | tail -1)" || true
+        if [[ "$waiting" != "$said" ]]; then
+            said="$waiting"
+            echo "app-test: $waiting" >&2
+        fi
+        sleep 1
+    done
+    grep '^app-test: ' "$log"
+    app_test_use "$(grep -oP '^app-test: holding \Kwin11-copy[12]' "$log")"
+    echo "app-test: create it with vm/remote.sh session-start $APP_TEST_VM"
 }
 
 # Release the lock app_test_lock took, from this or any later shell. Kills only a holder whose lock
@@ -318,22 +386,35 @@ app_test_unlock() {
     local pid
     pid="$(_app_test_lock_holder)"
     if [[ -z "$pid" ]]; then
-        echo "app_test_unlock: no app-test holder of the vm-win11 lock is running"
+        echo "app_test_unlock: no app-test holder of the vm-$(_app_test_locked_vm) lock is running"
         return 0
     fi
     kill "$pid" || return 1
     # Report release only once the holder has exited and the kernel has dropped its lock.
     for _ in $(seq 1 50); do
-        kill -0 "$pid" 2>/dev/null || { echo "app-test: released the vm-win11 build lock (pid $pid)"; return 0; }
+        kill -0 "$pid" 2>/dev/null || { _app_test_say_released "$pid"; return 0; }
         sleep 0.1
     done
     echo "app_test_unlock: pid $pid did not exit within 5 s" >&2
     return 1
 }
 
+_app_test_say_released() {
+    if [[ "${APP_TEST_VM:-}" == win11-copy* ]]; then
+        echo "app-test: released $APP_TEST_VM (pid $1); it is deleted within seconds"
+    else
+        echo "app-test: released the vm-win11 build lock (pid $1)"
+    fi
+}
+
 # Print the pid of the running app_test_lock holder, or nothing when no app-test run holds the lock.
+# On a copy, only this run's own hold counts, so one project never frees another's copy.
 _app_test_lock_holder() {
     local note pid
+    if [[ "${APP_TEST_VM:-}" == win11-copy* ]]; then
+        _app_test_copy_holder "$APP_TEST_VM"
+        return
+    fi
     note="$(cat "$(_app_test_lock_file)" 2>/dev/null)"
     [[ "$note" =~ ^pid\ ([0-9]+),\ repo\ app-test ]] || return 0
     pid="${BASH_REMATCH[1]}"
@@ -342,7 +423,20 @@ _app_test_lock_holder() {
     fi
 }
 
-_app_test_lock_file() { echo "${XDG_CACHE_HOME:-$HOME/.cache}/windows-build-tools/vm-win11.lock"; }
+# Print the pid holding temporary copy $1 for this run (APP_TEST_OWNER), or nothing.
+_app_test_copy_holder() {
+    local note
+    note="$(cat "${XDG_CACHE_HOME:-$HOME/.cache}/windows-build-tools/vm-$1.lock" 2>/dev/null || true)"
+    [[ "$note" =~ ^pid\ ([0-9]+),\ repo\ app-test\ \(owner\ ([^\)]*)\) && "${BASH_REMATCH[2]}" == "$APP_TEST_OWNER" ]] || return 0
+    if tr '\0' ' ' < "/proc/${BASH_REMATCH[1]}/cmdline" 2>/dev/null | grep -q "vm_copies.py hold"; then
+        echo "${BASH_REMATCH[1]}"
+    fi
+}
+
+# The VM whose lock app_test_lock takes: the chosen copy, otherwise win11 (win10 has no lock of its own).
+_app_test_locked_vm() { [[ "${APP_TEST_VM:-}" == win11-copy* ]] && echo "$APP_TEST_VM" || echo win11; }
+
+_app_test_lock_file() { echo "${XDG_CACHE_HOME:-$HOME/.cache}/windows-build-tools/vm-$(_app_test_locked_vm).lock"; }
 
 # Whole-screen capture from QEMU (works even with no session script running).
 app_test_screendump() {

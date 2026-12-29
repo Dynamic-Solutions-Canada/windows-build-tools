@@ -11,7 +11,11 @@
 #   vm/remote.sh running [vm]    # exit 0 when the VM runs
 #   vm/remote.sh screendump <vm> <local.ppm>   # whole screen through the QEMU monitor (for
 #                                               # android, the Debian console; use adb screencap)
-# <vm> is win11 (the build and Store-capture VM, and the default), win10, linux (an Ubuntu desktop,
+#   vm/remote.sh copies          # the master image's age and who uses the temporary copies
+#   vm/remote.sh master-refresh  # remake the master image from win11 (after Windows or tool updates)
+# <vm> is win11 (the build and Store-capture VM, and the default), win11-copy1 or win11-copy2 (its
+# temporary copies, for when it is busy: session-start creates one and session-end deletes it; see
+# vm/win11-copies.sh), win10, linux (an Ubuntu desktop,
 # set up by vm/linux/guest-setup.sh), or android (the emulator VM; its setup and adb use are in
 # /development/android-vm/README.md).
 #
@@ -40,6 +44,9 @@ SERVER_MIN_DISK_GB=40
 SERVER_STORAGE_PATH=/var/lib/vz
 SESSION_SNAPSHOT=apptest-session
 
+# shellcheck source=win11-copies.sh
+source "$VM_DIR/win11-copies.sh"
+
 # Set the settings for one VM: its name (which the build lock, known_hosts files and app-test use),
 # Proxmox VMID, address on the private bridge, and tunnel forwards as "local port:guest port".
 use_vm() {
@@ -49,6 +56,26 @@ use_vm() {
             VMID=110
             GUEST_IP=10.77.0.110
             FORWARDS=(2229:22 3389:3389)
+            ;;
+        win11-copy1)
+            NAME=win11-copy1
+            VMID=122
+            GUEST_IP=10.77.0.122
+            FORWARDS=(2241:22 3391:3389)
+            ;;
+        win11-copy2)
+            NAME=win11-copy2
+            VMID=123
+            GUEST_IP=10.77.0.123
+            FORWARDS=(2242:22 3392:3389)
+            ;;
+        win11-master-new)
+            # Only master-refresh uses this, once, while it holds win11's lock and address.
+            [[ -n "${MASTER_NEW:-}" ]] || { echo "remote.sh: win11-master-new is internal" >&2; exit 2; }
+            NAME=win11-master-new
+            VMID=$MASTER_NEW
+            GUEST_IP=10.77.0.110
+            FORWARDS=(2243:22)
             ;;
         win10)
             NAME=win10
@@ -69,7 +96,7 @@ use_vm() {
             FORWARDS=(2231:22 5555:5555)
             ;;
         *)
-            echo "remote.sh: unknown VM '$1' (win11, win10, linux or android)" >&2
+            echo "remote.sh: unknown VM '$1' (win11, win11-copy1, win11-copy2, win10, linux or android)" >&2
             exit 2
             ;;
     esac
@@ -150,6 +177,14 @@ close_tunnel() {
 }
 
 cmd_up() {
+    if is_copy "$NAME"; then
+        require_copy_lock
+        # A copy that does not exist yet is created; one shut down with "down" just starts again.
+        if [[ -z "$(vm_state)" ]]; then
+            cmd_copy_start
+            return
+        fi
+    fi
     if [[ "$(vm_state)" == running ]]; then
         echo "remote.sh: $NAME (VM $VMID) is already running on $SSH_HOST"
         open_tunnel
@@ -165,6 +200,9 @@ cmd_up() {
 # tunnel. A guest that has not stopped by then is stopped hard, so the next start never finds it
 # half-running.
 cmd_down() {
+    if is_copy "$NAME"; then
+        require_copy_lock
+    fi
     if [[ "$(vm_state)" == running ]]; then
         server "qm shutdown $VMID --timeout 120 --forceStop 1"
     else
@@ -229,6 +267,9 @@ cmd_status() {
     if server "qm listsnapshot $VMID" | grep -q " $SESSION_SNAPSHOT "; then
         echo "throwaway session: open (session-end rolls it back)"
     fi
+    if [[ "$NAME" == win11 ]]; then
+        cmd_copies_status
+    fi
     server "free -m | awk '/^Mem:/ { print \"server memory available: \" \$7 \" MB\" }'; df -h --output=avail $SERVER_STORAGE_PATH | tail -1 | sed 's|^ *|server disk free for $SERVER_STORAGE_PATH: |'"
 }
 
@@ -249,13 +290,16 @@ main() {
         down) cmd_down ;;
         tunnel) open_tunnel ;;
         status) cmd_status ;;
-        session-start) cmd_session_start ;;
-        session-end) cmd_session_end ;;
+        copies) cmd_copies_status ;;
+        master-refresh) cmd_master_refresh ;;
+        session-start) if is_copy "$NAME"; then cmd_copy_start; else cmd_session_start; fi ;;
+        session-end) if is_copy "$NAME"; then cmd_copy_end; else cmd_session_end; fi ;;
         running) [[ "$(vm_state)" == running ]] ;;
         screendump) cmd_screendump "${3:?screendump needs an output path}" ;;
         *)
-            echo "usage: vm/remote.sh up|down|tunnel|status|session-start|session-end|running [win11|win10|linux|android]" >&2
-            echo "       vm/remote.sh screendump win11|win10|linux|android <out.ppm>" >&2
+            echo "usage: vm/remote.sh up|down|tunnel|status|session-start|session-end|running [win11|win11-copy1|win11-copy2|win10|linux|android]" >&2
+            echo "       vm/remote.sh copies|master-refresh" >&2
+            echo "       vm/remote.sh screendump win11|win11-copy1|win11-copy2|win10|linux|android <out.ppm>" >&2
             exit 2
             ;;
     esac

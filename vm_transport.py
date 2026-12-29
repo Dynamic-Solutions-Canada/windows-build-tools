@@ -19,9 +19,11 @@ import tarfile
 import tempfile
 import uuid
 
+import build_lock
 import build_output
 import staged_packages
 import stand_in_signing
+import vm_copies
 
 # LogLevel hides OpenSSH's post-quantum notice, which Windows' OpenSSH triggers on every call.
 SSH_OPTIONS = ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '-o', 'LogLevel=ERROR']
@@ -54,13 +56,15 @@ def vm_host():
     """Return the SSH destination for the VM, or None when the VM transport does not apply.
 
     WINDOWS_BUILD_VM selects a destination explicitly. Otherwise a running win11
-    VM is used automatically, so projects need no extra setting. The VM is never
-    started here: starting it reserves memory and is the caller's decision.
+    VM is used automatically, so projects need no extra setting. win11 is never
+    started here: starting it reserves memory and is the caller's decision. While another run holds
+    win11's lock it counts as present even if it is stopped at that moment (a test session restarts
+    it), since run() can then queue or use a temporary copy.
     """
     explicit = os.environ.get('WINDOWS_BUILD_VM')
     if explicit:
         return explicit
-    return DEFAULT_VM if _vm_running() else None
+    return DEFAULT_VM if _vm_running() or build_lock.current_holder(f'vm-{DEFAULT_VM}') else None
 
 
 def forced_vm_host(requested):
@@ -84,7 +88,7 @@ def forced_vm_host(requested):
 
 def _ssh(host, command, **kwargs):
     """Run one command in the VM. Windows OpenSSH hands it to cmd.exe."""
-    return subprocess.run(['ssh', *SSH_OPTIONS, host, command], **kwargs)
+    return subprocess.run(['ssh', *SSH_OPTIONS, *vm_copies.ssh_destination(host), command], **kwargs)
 
 
 def _pwsh(host, script, **kwargs):
@@ -119,7 +123,7 @@ def _upload(host, local_stage, remote_stage):
         with tarfile.open(fileobj=archive, mode='w') as tar:
             tar.add(local_stage, arcname='.')
         archive.seek(0)
-        subprocess.run(['ssh', *SSH_OPTIONS, host, f'tar -xf - -C "{remote_stage}"'],
+        subprocess.run(['ssh', *SSH_OPTIONS, *vm_copies.ssh_destination(host), f'tar -xf - -C "{remote_stage}"'],
                        stdin=archive, check=True)
 
 
@@ -137,7 +141,7 @@ def _download(host, remote_stage, output):
     if not names:
         return
     with tempfile.TemporaryFile() as archive:
-        subprocess.run(['ssh', *SSH_OPTIONS, host, f'tar -cf - -C "{remote_stage}" ' + ' '.join(names)],
+        subprocess.run(['ssh', *SSH_OPTIONS, *vm_copies.ssh_destination(host), f'tar -cf - -C "{remote_stage}" ' + ' '.join(names)],
                        stdout=archive, check=False)
         archive.seek(0)
         with tarfile.open(fileobj=archive, mode='r') as tar:
@@ -242,10 +246,30 @@ def run(args, repo, config, snapshot_source, scripts_dir, signing=None):
         if args.dev or args.install:
             version_floor = _version_floor(repo, config['version_file'], described[1] if described else None)
 
-    # Queue behind other runs on this VM only; local Windows builds use their own lock.
-    import build_lock
-    held_lock = build_lock.acquire(f'vm-{host}', repo, no_wait=args.no_wait)  # noqa: F841 (kept open until return)
+    # Queue behind other runs on this VM only; local Windows builds use their own lock. A busy win11
+    # may be replaced by a temporary copy, but a destination the caller named is used as named.
+    if os.environ.get('WINDOWS_BUILD_VM'):
+        lease = vm_copies.Lease(host, build_lock.acquire(f'vm-{host}', repo, no_wait=args.no_wait))
+    else:
+        lease = vm_copies.acquire_build_vm(repo, _vm_running, no_wait=args.no_wait)
+    try:
+        code, output = _build(lease.host, args, repo, config, snapshot_source, scripts_dir, signing, version_floor)
+        # A copy has nothing left to do; win11 stays held through the install, as before.
+        if lease.is_copy:
+            lease.release()
+        if code == 0 and args.install:
+            code = remote_install.install(args, repo, config, scripts_dir, output)
+        return code
+    finally:
+        lease.release()
 
+
+def _build(host, args, repo, config, snapshot_source, scripts_dir, signing, version_floor):
+    """Build in the VM this run holds, and return (exit code, output folder).
+
+    host: win11, a temporary copy or the named destination; version_floor: the version a dev build
+    must exceed, or None. The other arguments are run()'s.
+    """
     if args.platform is None:
         args.platform = _guest_platform(host)
         print(f'Platform: {args.platform} ({host}; pass --platform to override)', flush=True)
@@ -283,7 +307,7 @@ def run(args, repo, config, snapshot_source, scripts_dir, signing=None):
         # Phase 2: run the shared build script, teeing output into console.log.
         with (output / 'console.log').open('wb') as console:
             process = subprocess.Popen(
-                ['ssh', *SSH_OPTIONS, host,
+                ['ssh', *SSH_OPTIONS, *vm_copies.ssh_destination(host),
                  f'pwsh -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{remote_stage}\\build-staged.ps1" -Stage "{remote_stage}"'],
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             for line in process.stdout:
@@ -311,6 +335,4 @@ def run(args, repo, config, snapshot_source, scripts_dir, signing=None):
                 print(f'Build may still be running; VM stage preserved: {remote_stage}', file=sys.stderr)
             print(f'Results: {output}', flush=True)
 
-    if code == 0 and args.install:
-        code = remote_install.install(args, repo, config, scripts_dir, output)
-    return code
+    return code, output

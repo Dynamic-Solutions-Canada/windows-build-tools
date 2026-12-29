@@ -27,7 +27,10 @@
 # (CAPTURE_SESSION_VGA and CAPTURE_SESSION_ARGS override them) and always ends it, rolling everything
 # back, even after a failure. --in-session uses a session the caller started and leaves it running.
 #
-# Needs the build lock (app_test_lock): the session and the language switches change win11.
+# Needs the build lock (app_test_lock): the session and the language switches change win11. When win11
+# is busy, run app_test_use win11-copy and app_test_lock, then pass --vm win11-copy: everything happens
+# in that temporary copy, which is deleted at the end. Hooks and anything they call must then use
+# "$APP_TEST_VM", not the name win11; a hook that names it is refused, since it would change win11 itself.
 set -Eeuo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -41,6 +44,7 @@ CAPTURE_DATE=
 CAPTURE_TIME=10:30
 CAPTURE_OUT="${PWD}/.artifacts/captures"
 IN_SESSION=0
+CAPTURE_VM=win11
 LOCALES=()
 FAILED=()
 OWN_SESSION=0
@@ -48,7 +52,7 @@ OWN_SESSION=0
 log() { echo "capture: [$(TZ=America/Toronto date '+%-I:%M %p')] $*"; }
 
 usage() {
-    echo "usage: capture-locales.sh --setup <hook> --capture <hook> [--teardown <hook>] --date YYYY-MM-DD [--time HH:MM] [--out <dir>] [--in-session] <locale>..." >&2
+    echo "usage: capture-locales.sh --setup <hook> --capture <hook> [--teardown <hook>] --date YYYY-MM-DD [--time HH:MM] [--out <dir>] [--in-session] [--vm win11|win11-copy] <locale>..." >&2
     exit 2
 }
 
@@ -62,12 +66,26 @@ parse_args() {
             --time) CAPTURE_TIME="$2"; shift 2 ;;
             --out) CAPTURE_OUT="$(realpath -m "$2")"; shift 2 ;;
             --in-session) IN_SESSION=1; shift ;;
+            --vm) CAPTURE_VM="$2"; shift 2 ;;
             -*) usage ;;
             *) LOCALES+=("$1"); shift ;;
         esac
     done
     [[ -f "$SETUP_HOOK" && -f "$CAPTURE_HOOK" && "$CAPTURE_DATE" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ && "$CAPTURE_TIME" =~ ^[0-2][0-9]:[0-5][0-9]$ ]] || usage
     (( ${#LOCALES[@]} )) || usage
+}
+
+# With a copy, stop before anything starts when a hook names win11 outside a comment: it would then
+# change the real win11, which another project may be using.
+refuse_hooks_naming_win11() {
+    local hook
+    [[ "$CAPTURE_VM" != win11 ]] || return 0
+    for hook in "$SETUP_HOOK" "$CAPTURE_HOOK" ${TEARDOWN_HOOK:+"$TEARDOWN_HOOK"}; do
+        if grep -vE '^[[:space:]]*#' "$hook" | grep -E '(^|[^[:alnum:]_-])win11([^[:alnum:]_-]|$)' >/dev/null; then
+            echo "capture-locales.sh: $hook names win11 itself; make it use \"\$APP_TEST_VM\" to capture on $CAPTURE_VM" >&2
+            exit 1
+        fi
+    done
 }
 
 # Start the throwaway session, unless the caller started one. Returns with SSH answering.
@@ -77,7 +95,7 @@ start_session() {
     else
         WINDOWS_VM_SESSION_VGA="${CAPTURE_SESSION_VGA:-none}" \
             WINDOWS_VM_SESSION_ARGS="${CAPTURE_SESSION_ARGS:-$DEFAULT_SESSION_ARGS}" \
-            "$VM_DIR/remote.sh" session-start win11
+            "$VM_DIR/remote.sh" session-start "$CAPTURE_VM"
         OWN_SESSION=1
     fi
     app_test_wait 20
@@ -92,7 +110,7 @@ end_session() {
     fi
     if (( OWN_SESSION )); then
         log "ending the session"
-        "$VM_DIR/remote.sh" session-end win11 || true
+        "$VM_DIR/remote.sh" session-end "$CAPTURE_VM" || true
     fi
 }
 
@@ -174,9 +192,9 @@ run_capture_hook() {
     export -f log wait_desktop prepare_desktop
     LOCALE="$1" APP_TEST_OWNER="$APP_TEST_OWNER" bash -Eeuo pipefail -c '
         source "$1"
-        app_test_use win11
+        app_test_use "$3"
         source "$2"
-    ' capture-hook "$HERE/app-test.sh" "$CAPTURE_HOOK"
+    ' capture-hook "$HERE/app-test.sh" "$CAPTURE_HOOK" "$CAPTURE_VM"
 }
 
 # One language: switch, prepare, run the app's capture hook, and keep a full-screen look for review.
@@ -201,11 +219,14 @@ main() {
     parse_args "$@"
     # shellcheck source=/dev/null
     source "$HERE/app-test.sh"
-    app_test_use win11
+    app_test_use "$CAPTURE_VM"
     if [[ -z "$(_app_test_lock_holder)" ]]; then
-        echo "capture-locales.sh: take app_test_lock first; this changes win11" >&2
+        echo "capture-locales.sh: take app_test_lock first; this changes $CAPTURE_VM" >&2
         exit 1
     fi
+    # "win11-copy" became the copy this run holds.
+    CAPTURE_VM="$APP_TEST_VM"
+    refuse_hooks_naming_win11
     mkdir -p "$CAPTURE_OUT"
     # Hooks that call other windows-build-tools-based scripts (an app's own VM helpers) find this
     # checkout through WINDOWS_BUILD_TOOLS.

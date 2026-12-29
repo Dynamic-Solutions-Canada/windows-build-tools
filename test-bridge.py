@@ -29,6 +29,7 @@ import remote_install
 import stage_cleanup
 import staged_packages
 import stand_in_signing
+import vm_copies
 import vm_transport
 
 BRIDGE = Path(__file__).with_name('windows-build.py')
@@ -124,6 +125,22 @@ class AppTestLockTests(unittest.TestCase):
             finally:
                 unlocked = self.app_test(cache, 'app_test_unlock')
             self.assertIn('released', unlocked.stdout)
+            self.assert_vm_lock_held(cache, False)
+
+    def test_a_request_whose_shell_is_stopped_never_takes_the_lock(self):
+        with tempfile.TemporaryDirectory(prefix='app-test-lock-') as cache:
+            with mock.patch.dict(os.environ, XDG_CACHE_HOME=cache):
+                held = build_lock.acquire('vm-win11', '/development/some-app')
+            with held:
+                shell = subprocess.Popen(['bash', '-c', f'source "{self.APP_TEST}"; app_test_lock'],
+                                         env=dict(os.environ, XDG_CACHE_HOME=cache, APP_TEST_LOCK_MINUTES='2'),
+                                         stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+                self.assertIn('Waiting', shell.stderr.readline())
+                shell.kill()
+                shell.wait()
+                shell.stderr.close()
+                time.sleep(2.5)
+            time.sleep(2.5)
             self.assert_vm_lock_held(cache, False)
 
     def test_unlock_never_touches_a_real_builds_lock(self):
@@ -721,14 +738,18 @@ class StagedPackagesTests(unittest.TestCase):
 class VmTransportChoiceTests(unittest.TestCase):
     """--vm or WINDOWS_BUILD_VM chooses the VM transport, even with host build tools present."""
 
-    def choose(self, requested, env_vm=None, running=False):
+    def choose(self, requested, env_vm=None, running=False, holder=None):
         """forced_vm_host(requested) with WINDOWS_BUILD_VM set to env_vm (None: unset) and the VM up or not."""
         env = {key: value for key, value in os.environ.items() if key != 'WINDOWS_BUILD_VM'}
         if env_vm:
             env['WINDOWS_BUILD_VM'] = env_vm
         with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(vm_transport.build_lock, 'current_holder', return_value=holder), \
                 mock.patch.object(vm_transport, '_vm_running', return_value=running):
             return vm_transport.forced_vm_host(requested)
+
+    def test_a_held_win11_counts_even_while_its_session_restarts_it(self):
+        self.assertEqual(self.choose(requested=True, running=False, holder='pid 1, repo app-test'), 'win11')
 
     def test_the_environment_variable_forces_its_destination(self):
         self.assertEqual(self.choose(False, env_vm='other-vm'), 'other-vm')
@@ -777,6 +798,169 @@ class VmTransportChoiceTests(unittest.TestCase):
                     mock.patch.object(bridge.vm_transport, 'run', return_value=0) as run:
                 self.assertEqual(bridge.main(), 0)
             run.assert_called_once()
+
+
+class TemporaryCopyTests(unittest.TestCase):
+    """vm_copies.py: when a build waits for win11, when it gets a copy, and who deletes copies."""
+
+    def setUp(self):
+        cache = tempfile.TemporaryDirectory(prefix='vm-copies-')
+        self.addCleanup(cache.cleanup)
+        self.calls = []
+        self.clock = 0.0
+        self.create_code = 0
+        for patcher in (
+                mock.patch.dict(os.environ, XDG_CACHE_HOME=cache.name),
+                mock.patch.object(vm_copies, '_remote', side_effect=self.remote),
+                mock.patch.object(vm_copies, 'start_keeper'),
+                mock.patch.object(vm_copies, '_wait_until_ready'),
+                mock.patch.object(vm_copies.time, 'monotonic', side_effect=lambda: self.clock),
+                mock.patch.object(vm_copies.time, 'sleep', side_effect=self.sleep)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.on_sleep = lambda: None
+
+    def remote(self, command, copy, **settings):
+        self.calls.append((command, copy))
+        code = self.create_code if command == 'session-start' else 0
+        return subprocess.CompletedProcess([], code, 'no room' if code else '', '')
+
+    def sleep(self, seconds):
+        self.clock += seconds
+        self.on_sleep()
+
+    def acquire(self, **options):
+        with contextlib.redirect_stdout(io.StringIO()):
+            return vm_copies.acquire_build_vm('next', lambda: True, **options)
+
+    def hold(self, target, note):
+        handle = build_lock.acquire(target, note)
+        self.addCleanup(handle.close)
+        return handle
+
+    def test_a_free_win11_is_used_and_the_server_is_never_asked(self):
+        lease = self.acquire()
+        self.assertEqual((lease.host, lease.is_copy, self.calls), ('win11', False, []))
+        lease.release()
+        self.assertEqual(self.calls, [])
+
+    def test_a_short_build_ahead_is_waited_for(self):
+        held = self.hold('vm-win11', '/development/app')
+        self.on_sleep = lambda: held.close() if self.clock >= 60 else None
+        lease = self.acquire()
+        self.assertEqual((lease.host, self.calls), ('win11', []))
+        lease.release()
+
+    def test_a_long_build_ahead_leads_to_a_copy_after_the_wait(self):
+        self.hold('vm-win11', '/development/app')
+        lease = self.acquire()
+        self.assertEqual(lease.host, 'win11-copy1')
+        self.assertEqual(self.clock, vm_copies.BUILD_WAIT_SECONDS)
+        lease.release()
+
+    def test_a_test_session_ahead_leads_to_a_copy_at_once_and_release_deletes_it(self):
+        self.hold('vm-win11', 'app-test, held until later')
+        lease = self.acquire()
+        self.assertEqual((lease.host, self.clock), ('win11-copy1', 0))
+        self.calls.clear()
+        lease.release()
+        lease.release()
+        self.assertEqual(self.calls, [('session-end', 'win11-copy1')])
+        self.assertIsNone(build_lock.current_holder('vm-win11-copy1'))
+
+    def test_a_second_job_gets_the_second_copy_and_a_third_queues(self):
+        held = self.hold('vm-win11', 'app-test, held until later')
+        first, second = self.acquire(), self.acquire()
+        self.assertEqual([first.host, second.host], ['win11-copy1', 'win11-copy2'])
+        with self.assertRaisesRegex(build_lock.BuildLockBusy, 'both temporary copies are in use'):
+            self.acquire(no_wait=True)
+        self.on_sleep = lambda: held.close() if self.clock >= 500 else None
+        third = self.acquire()
+        self.assertEqual(third.host, 'win11')
+        for lease in (first, second, third):
+            lease.release()
+
+    def test_a_win11_stopped_by_a_session_that_just_ended_leads_to_a_copy(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            lease = vm_copies.acquire_build_vm('next', lambda: False)
+        self.assertEqual((lease.host, self.clock), ('win11-copy1', 0))
+        lease.release()
+
+    def test_a_server_that_does_not_answer_is_not_reported_as_copies_in_use(self):
+        with mock.patch.object(vm_copies, 'delete_copy', return_value=False), \
+                self.assertRaisesRegex(vm_copies.CopyUnavailable, 'could not confirm'):
+            vm_copies.claim_slot('next')
+        self.assertIsNone(build_lock.current_holder('vm-win11-copy1'))
+
+    def test_without_room_a_build_queues_for_win11_and_frees_the_copys_lock(self):
+        held = self.hold('vm-win11', 'app-test, held until later')
+        self.create_code = vm_copies.NO_ROOM
+        self.on_sleep = lambda: held.close() if self.clock >= 90 else None
+        lease = self.acquire()
+        self.assertEqual(lease.host, 'win11')
+        self.assertGreater(self.calls.count(('session-start', 'win11-copy1')), 1)
+        self.assertIsNone(build_lock.current_holder('vm-win11-copy1'))
+        lease.release()
+
+    def test_a_failed_creation_is_not_repeated(self):
+        held = self.hold('vm-win11', 'app-test, held until later')
+        self.create_code = 1
+        self.on_sleep = lambda: held.close() if self.clock >= 90 else None
+        self.acquire().release()
+        self.assertEqual(self.calls.count(('session-start', 'win11-copy1')), 1)
+
+    def test_a_vm_the_caller_named_is_never_deleted(self):
+        vm_copies.Lease('win11-copy1', build_lock.acquire('vm-win11-copy1', 'app')).release()
+        self.assertEqual(self.calls, [])
+
+    def test_the_keeper_deletes_only_after_the_holder_is_gone(self):
+        held = self.hold('vm-win11-copy1', 'killed-job')
+        with mock.patch.object(build_lock.time, 'sleep', side_effect=lambda _: (self.assertEqual(self.calls, []), held.close())), \
+                contextlib.redirect_stdout(io.StringIO()):
+            vm_copies.run_keeper('win11-copy1')
+        self.assertEqual(self.calls, [('session-end', 'win11-copy1')])
+
+
+class CopyServerGuardTests(unittest.TestCase):
+    """vm/copy-server.sh deletes a VM only when its number, name and marker are all this tool's."""
+
+    SCRIPT = BRIDGE.parent / 'vm/copy-server.sh'
+
+    def delete(self, arguments, name='win11-copy1', description='windows-build-tools-temporary token=5', template=''):
+        """Run "delete" against a stand-in qm; return the exit code and the qm commands that change a VM."""
+        with tempfile.TemporaryDirectory(prefix='copy-server-') as directory:
+            root = Path(directory)
+            log = root / 'log'
+            log.touch()
+            config = f'name: {name}\ndescription: {description}\n' + (f'template: {template}\n' if template else '')
+            (root / 'config').write_text(config)
+            (root / 'qm').write_text(f'#!/bin/bash\n[ "$1" = config ] && exec cat {root}/config\necho "$*" >> {log}\n')
+            (root / 'systemctl').write_text('#!/bin/bash\n')
+            for tool in ('qm', 'systemctl'):
+                (root / tool).chmod(0o755)
+            script = root / 'copy-server.sh'
+            # The VM's configuration file is the only thing looked up by path.
+            script.write_text(self.SCRIPT.read_text().replace('/etc/pve/qemu-server/$1.conf', f'{root}/config'))
+            result = subprocess.run(['bash', str(script), 'delete', *arguments], capture_output=True, text=True,
+                                    env=dict(os.environ, PATH=f'{root}:{os.environ["PATH"]}'))
+            return result.returncode, log.read_text().split('\n')[:-1]
+
+    def test_deletes_its_own_copy(self):
+        self.assertEqual(self.delete(['win11-copy1']), (0, ['stop 122', 'destroy 122']))
+
+    def test_refuses_every_other_name(self):
+        for name in ('win11', 'win10', '110', 'win11-master', 'win11-copy3'):
+            with self.subTest(name):
+                self.assertEqual(self.delete([name]), (2, []))
+
+    def test_refuses_a_vm_that_is_not_its_own(self):
+        self.assertEqual(self.delete(['win11-copy1'], name='somebody-elses'), (1, []))
+        self.assertEqual(self.delete(['win11-copy1'], description='a real server'), (1, []))
+        self.assertEqual(self.delete(['win11-copy1'], template='1'), (1, []))
+
+    def test_an_old_time_limit_leaves_a_newer_copy_alone(self):
+        self.assertEqual(self.delete(['win11-copy1', '4']), (0, []))
+        self.assertEqual(self.delete(['win11-copy1', '5']), (0, ['stop 122', 'destroy 122']))
 
 
 class StandInSigningTests(unittest.TestCase):

@@ -15,6 +15,7 @@ import fcntl
 import os
 from pathlib import Path
 import re
+import threading
 import time
 
 POLL_SECONDS = 2
@@ -37,6 +38,46 @@ def _describe_holder(handle):
     return note or 'holder details not yet written'
 
 
+def _lock_path(target):
+    """Return the lock file for one build target."""
+    return _lock_directory() / (re.sub(r'[^A-Za-z0-9_.-]', '_', target) + '.lock')
+
+
+def current_holder(target):
+    """Return the running holder's "pid N, repo X" note, or None when nobody holds the lock.
+
+    Only looks: the lock is tried and let go at once, and the last holder's note stays in the file.
+    """
+    try:
+        handle = open(_lock_path(target), encoding='utf-8')
+    except FileNotFoundError:
+        return None
+    with handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            return None
+        except BlockingIOError:
+            return _describe_holder(handle)
+
+
+def quit_with_requester(pid):
+    """End this process if process pid exits before the returned function is called.
+
+    For a background process that waits for a lock on behalf of a shell and then outlives it: a request
+    whose shell was stopped must not take the lock later with nobody using it. Call the returned
+    function once the lock is held.
+    """
+    taken = threading.Event()
+
+    def watch():
+        while not taken.wait(1):
+            if not os.path.exists(f'/proc/{pid}'):
+                os._exit(1)
+
+    threading.Thread(target=watch, daemon=True).start()
+    return taken.set
+
+
 def acquire(target, repo, no_wait=False):
     """Take the exclusive build lock for one Windows build target and return its handle.
 
@@ -49,8 +90,7 @@ def acquire(target, repo, no_wait=False):
     """
     directory = _lock_directory()
     directory.mkdir(parents=True, exist_ok=True)
-    safe_target = re.sub(r'[^A-Za-z0-9_.-]', '_', target)
-    handle = open(directory / f'{safe_target}.lock', 'a+', encoding='utf-8')
+    handle = open(_lock_path(target), 'a+', encoding='utf-8')
 
     # Phase 1: try at once, then poll so the wait stays interruptible and reports changes.
     announced = None

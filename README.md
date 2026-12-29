@@ -62,7 +62,7 @@ Overlapping runs have failed with `UtilAcceptVsock ... accept4 failed 110` from
 `pwsh.exe`. A queued run prints `Waiting for another windows-build run on local
 (pid N, repo X)` and starts by itself when the lock is free. Pass `--no-wait`
 (`npm run verify:desktop -- --no-wait`) to fail at once instead. The local host and
-each VM have separate locks under `~/.cache/windows-build-tools/`. The lock is
+each VM have separate locks (a run that finds `win11` busy may use a [temporary copy](#temporary-copies-of-win11)) under `~/.cache/windows-build-tools/`. The lock is
 released when the run exits for any reason, including a crash or `kill -9`, so
 there is never a stale lock to delete. Do not write `pgrep` wait loops around these
 commands; just run them, and they will queue.
@@ -125,6 +125,51 @@ The guests sit on the server's private NAT bridge (`vmbr1`, 10.77.0.0/24) at fix
 
 History: until December 11, 2026 these guests ran as `dockurr/windows` containers on the home server, which had too little memory to spare (one VM barely fit, and captures waited hours for room) and ran from a spinning disk. The Proxmox VMs were made from byte-for-byte copies of those disks, then the home server's containers and disks were removed. On Proxmox, WSL 2 runs in `win11` with the server's default Windows CPU settings (`cpu: host` plus Proxmox's Hyper-V enlightenments and `hv-tlbflush`), and a Store capture takes about a third of the time it took there.
 
+### Temporary copies of win11
+
+When `win11` is busy, a job can use a temporary copy of it, `win11-copy1` or `win11-copy2` (VMs 122 and 123, 10.77.0.122 and 10.77.0.123, 8 GB and 6 cores each). A copy starts from a clean master image, not from whatever `win11` holds at that moment, and is deleted after use.
+
+**Builds** choose by themselves, with the same commands. `win11` is used when it is free. Behind another build, a run waits up to 2 minutes, since builds take about a minute. Behind a test session, or after those 2 minutes, it creates a copy, builds there and deletes it. When both copies are in use, or the server has no room, it queues for whichever is free first and says why. `--no-wait` still never queues: it uses a free copy or fails. A build sent to a named VM with `WINDOWS_BUILD_VM` always uses that one. `win11` itself is still never started automatically.
+
+**Test sessions** ask for a copy, because projects' scripts name `win11`:
+
+```bash
+source vm/app-test/app-test.sh
+app_test_use win11-copy                  # in later shells this finds the copy this run holds
+app_test_lock                            # takes a free copy and prints its name; waits when both are in use
+vm/remote.sh session-start "$APP_TEST_VM"   # creates and starts it; session hardware settings work as usual
+app_test_wait 10
+# ... test as on win11 ...
+vm/remote.sh session-end "$APP_TEST_VM"     # deletes it
+app_test_unlock                          # also deletes it, if session-end was skipped
+```
+
+For Store captures, take the copy the same way, then pass `--vm win11-copy` to `capture-locales.sh`. The project's hooks must use `$APP_TEST_VM` rather than the name `win11`; hooks that name it are refused. A copy belongs to the run that took it (`APP_TEST_OWNER`, by default the repository folder's name, so two sessions in one folder need different ones); `up`, `down`, `session-start` and `session-end` refuse everyone else's.
+
+| Limit | Value | When it is reached |
+|---|---|---|
+| Copies at once | 2 | Jobs queue |
+| Memory | 8 GB a copy, with 4 GB left over and `win11`'s 8 GB kept back while it is stopped | The job says so and queues; `session-start` waits |
+| Disk | 40 GB must stay free | The same |
+| Test session | 180 minutes; set `APP_TEST_LOCK_MINUTES` before `app_test_lock` | The copy is deleted, with any work left in it |
+| Any copy | 210 minutes from its creation, or a longer test session's own length plus 30 | A timer on the server deletes it, even when this machine is off |
+
+When a job is killed, a background process here (`vm_copies.py keeper`) deletes its copy within seconds; its log is `~/.cache/windows-build-tools/keeper-<copy>.log`. Only VMs 122 and 123 can be deleted as copies, and only when the name and marker in the VM's settings match too (`vm/copy-server.sh`).
+
+**The master image** (VM 120 or 121) is a Proxmox template: it never runs, and copies share its disk. After updating Windows or the build tools in `win11`, remake it:
+
+```bash
+vm/remote.sh down             # win11 must be stopped, with no session open
+vm/remote.sh master-refresh   # holds win11's lock throughout
+vm/remote.sh copies           # the master's age, and who uses the copies
+```
+
+A refresh reads `win11` and changes nothing in it. The new image starts once to be set up: `vm/oem/guest-address.ps1` replaces the fixed address with a startup task that takes each copy's address from its network card. The old master stays until the new one works and no copy uses it. `status` and `copies` say so when the master is over 30 days old.
+
+Measured on 2026-12-29: a copy is created in about 8 seconds and answers after about 50, also with two starting at once, and is deleted in about 5. A refresh held `win11` for 106 seconds. The master takes 44 GB of disk, and a copy wrote about 1 GB during a build.
+
+**Licensing:** `win11` is not activated, and neither are copies. Microsoft's Windows 11 terms ask for a separate licence for each virtual machine and for activation. Take that into account before relying on them. VMs 120 to 123 are excluded from the nightly backup job.
+
 ### Throwaway sessions
 
 `vm/remote.sh session-start` takes a Proxmox snapshot of the stopped VM and starts it; `vm/remote.sh session-end` shuts it down and rolls the disk and the VM's settings back, so nothing the session did remains. A session survives guest restarts, so it can enable Windows features that need one, or switch display languages. For session-only hardware, set `WINDOWS_VM_SESSION_VGA` (for example `none`) and `WINDOWS_VM_SESSION_ARGS` (raw QEMU arguments, shell-quoted) for `session-start`; the rollback removes them. Store screenshots at 200% use a 3840 x 2160 display and a sound card that way (QEMU 9.2 there has no `outputs` property, so the monitor keeps a generic name); `vm/app-test/capture-locales.sh` sets both:
@@ -137,7 +182,7 @@ WINDOWS_VM_SESSION_ARGS="-device '{\"driver\":\"virtio-vga\",\"xres\":3840,\"yre
 vm/remote.sh session-end
 ```
 
-Enable WSL 2 (Virtual Machine Platform) only inside a session, so the base disk stays without Hyper-V. Hold the build lock (`app_test_lock`) for sessions on `win11`.
+Enable WSL 2 (Virtual Machine Platform) only inside a session, so the base disk stays without Hyper-V. Hold the build lock (`app_test_lock`) for sessions on `win11`. When it is busy, use a [temporary copy](#temporary-copies-of-win11).
 
 ### Keeping the guests small
 
@@ -198,7 +243,7 @@ To rebuild it: create VM 113 with `qm` from Ubuntu's `server-cloudimg-amd64` ima
 
 | File | Runs | Does |
 |---|---|---|
-| `app-test.sh` | Host, sourced | `app_test_use win10\|win11`, `app_test_lock` and `app_test_unlock` for `win11`, `app_test_effects` (window effects on `win11`), `app_test_clock` (guest time zone and boot resync), `app_test_language` (the guest's display language as a set; see "Localized captures"), then `app_test_put`, `app_test_put_runtime` (the Windows App Runtime from the NuGet cache), `app_test_ps` (over SSH), `app_test_ui` (a script in the desktop session), `app_test_run` (one line in the desktop session), `app_test_get`, `app_test_screendump` (whole screen through the QEMU monitor, no session needed) and `app_test_clean` (undo the session and remove `C:\apptest`) |
+| `app-test.sh` | Host, sourced | `app_test_use win10\|win11\|win11-copy`, `app_test_lock` and `app_test_unlock` for `win11` and its copies, `app_test_effects` (window effects on `win11`), `app_test_clock` (guest time zone and boot resync), `app_test_language` (the guest's display language as a set; see "Localized captures"), then `app_test_put`, `app_test_put_runtime` (the Windows App Runtime from the NuGet cache), `app_test_ps` (over SSH), `app_test_ui` (a script in the desktop session), `app_test_run` (one line in the desktop session), `app_test_get`, `app_test_screendump` (whole screen through the QEMU monitor, no session needed) and `app_test_clean` (undo the session and remove `C:\apptest`) |
 | `install-package.ps1` | Guest, desktop session (`app_test_run`) | Installs any Windows App Runtime packages in `C:\apptest\deps` (skipping, and not recording, any the guest already has at that version or higher, and the whole older release when the guest's runtime framework is newer), trusts the signer's public certificate taken from the package's own signature, then installs or updates the app; records everything it adds in `C:\apptest\installed.txt` |
 | `remove-packages.ps1` | Guest, desktop session | Removes what `installed.txt` records, newest first (a newer version only when the guest did not have that package family before, so the guest's own packages stay), and untrusts the certificate if the install trusted it; also after a failed install |
 | `screenshot-desktop.ps1` | Guest, desktop session | `-Mode Prepare` saves the desktop settings, then sets the screenshot desktop: the dark bloom wallpaper (`img19.jpg`), no desktop icons, no taskbar search box, Widgets or app notifications (Windows then refuses taskbar pin requests, since its pin prompt is a notification: turn them on around a pin step), Edge and Store unpinned, dark mode for Windows and apps, transparency on, and a 1920 x 1080 desktop for the session: 1920 x 1080 at 100% display scale, or 3840 x 2160 at 200% with `-Scale 200`. `-Mode Restore` puts it all back, including the display scale and the taskbar pins exactly as saved, so a pin a test added is removed (deleting only its shortcut leaves a dead button) |
