@@ -1,19 +1,19 @@
 <#
 .SYNOPSIS
-Give a temporary copy of win11 its own address, taken from its network card.
+Give a temporary copy of a Windows template its own address, taken from its network card.
 
 .DESCRIPTION
-The private bridge has no DHCP, so win11 keeps a fixed address inside Windows. Copies of its disk
-would all start with that same address. vm/remote.sh master-refresh therefore runs this with -Install
-in the master image: it removes the fixed address from the saved settings, registers a startup task
-that runs this script, and shuts the guest down. win11 itself never gets the task.
+The private bridge has no DHCP, and copies of one disk would all start with the same saved address.
+vm/remote.sh template-finish therefore runs this with -Install in the VM that becomes the template: it
+removes the fixed address from the saved settings, registers a startup task that runs this script, and
+shuts the guest down.
 
-At each start the task reads the network card's hardware address. Copies get 02:0A:4D:00:00:NN, and NN
+At each start the task reads the network card's hardware address. Copies and update VMs get 02:0A:4D:00:00:NN, and NN
 (hexadecimal) is the last part of the guest's address, 10.77.0.NN. With any other card it does nothing.
 The network is also marked Private, because the guest's SSH firewall rule covers only that profile.
 Results go to C:\OEM\guest-address.log.
 
-.PARAMETER Install Set the master image up as described, then shut it down.
+.PARAMETER Install Set the template up as described, then shut it down.
 #>
 param(
     [switch]$Install
@@ -63,7 +63,7 @@ function Set-CopyAddress($Adapter) {
     Write-Host "address: $address"
 }
 
-# ── Setup, in the master image only ──
+# ── Setup, in the VM that becomes the template ──
 if ($Install) {
     if ($PSCommandPath -ne $ScriptPath) {
         Copy-Item $PSCommandPath $ScriptPath -Force
@@ -80,7 +80,7 @@ if ($Install) {
     $config = Get-CimInstance Win32_NetworkAdapterConfiguration -Filter "InterfaceIndex=$($adapter.ifIndex)"
     Invoke-CimMethod -InputObject $config -MethodName SetTcpipNetbios -Arguments @{ TcpipNetbiosOptions = [uint32]2 } | Out-Null
 
-    # Build folders that interrupted builds left in win11 would otherwise be in every copy.
+    # Build folders that interrupted builds left behind would otherwise be in every copy.
     Remove-Item (Join-Path $env:TEMP 'WindowsAppBuilds\*') -Recurse -Force -ErrorAction SilentlyContinue
 
     # This may end the SSH session that runs the script; the shutdown still follows.

@@ -1,16 +1,12 @@
 #!/usr/bin/env bash
-# Capture an app in several display languages in ONE throwaway session on win11, switching the
-# language inside the session instead of on the base disk. Run from the app's repo root:
+# Capture an app in several display languages in ONE throwaway session on a temporary copy of win11,
+# switching the language inside the session. Run from the app's repo root:
 #
 #   vm/app-test/capture-locales.sh --setup capture/setup.sh --capture capture/shoot.sh \
 #       --date 2026-12-10 --out .artifacts/captures en-US de-DE es-ES fr-FR zh-CN pt-BR ja-JP
 #
-# The old loop gave every language its own session: switch the base disk (boot, switch, shut down),
-# start a fresh session, then repeat the app's whole setup, about 11 minutes a language, most of it
-# repeated setup. A guest restart keeps a throwaway session (a Proxmox snapshot), so here the
-# session starts once, the app's setup runs once, and each language
-# costs a switch, a restart and the captures. The base disk never leaves en-US, so nothing has to
-# switch it back afterwards.
+# A guest restart keeps the session, so it starts once, the app's setup runs once, and each language costs
+# a switch, a restart and the captures. The template the copy came from never leaves en-US.
 #
 # Hooks are bash files sourced in this shell after app_test_use win11, so every app_test_* function
 # is available to them:
@@ -24,13 +20,11 @@
 #              is reported and the loop goes on; rerun just those languages afterwards.
 #
 # Session: this starts the throwaway session with a 3840 x 2160 display and a sound card
-# (CAPTURE_SESSION_VGA and CAPTURE_SESSION_ARGS override them) and always ends it, rolling everything
-# back, even after a failure. --in-session uses a session the caller started and leaves it running.
+# (CAPTURE_SESSION_VGA and CAPTURE_SESSION_ARGS override them) and always ends it, deleting the copy,
+# even after a failure. --in-session uses a session the caller started and leaves it running.
 #
-# Needs the build lock (app_test_lock): the session and the language switches change win11. When win11
-# is busy, run app_test_use win11-copy and app_test_lock, then pass --vm win11-copy: everything happens
-# in that temporary copy, which is deleted at the end. Hooks and anything they call must then use
-# "$APP_TEST_VM", not the name win11; a hook that names it is refused, since it would change win11 itself.
+# Needs a copy taken with app_test_use win11 and app_test_lock. Hooks, and scripts they call, reach the same
+# one with app_test_use win11 or as APP_TEST_VM.
 set -Eeuo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -44,7 +38,6 @@ CAPTURE_DATE=
 CAPTURE_TIME=10:30
 CAPTURE_OUT="${PWD}/.artifacts/captures"
 IN_SESSION=0
-CAPTURE_VM=win11
 LOCALES=()
 FAILED=()
 OWN_SESSION=0
@@ -52,7 +45,7 @@ OWN_SESSION=0
 log() { echo "capture: [$(TZ=America/Toronto date '+%-I:%M %p')] $*"; }
 
 usage() {
-    echo "usage: capture-locales.sh --setup <hook> --capture <hook> [--teardown <hook>] --date YYYY-MM-DD [--time HH:MM] [--out <dir>] [--in-session] [--vm win11|win11-copy] <locale>..." >&2
+    echo "usage: capture-locales.sh --setup <hook> --capture <hook> [--teardown <hook>] --date YYYY-MM-DD [--time HH:MM] [--out <dir>] [--in-session] <locale>..." >&2
     exit 2
 }
 
@@ -66,26 +59,12 @@ parse_args() {
             --time) CAPTURE_TIME="$2"; shift 2 ;;
             --out) CAPTURE_OUT="$(realpath -m "$2")"; shift 2 ;;
             --in-session) IN_SESSION=1; shift ;;
-            --vm) CAPTURE_VM="$2"; shift 2 ;;
             -*) usage ;;
             *) LOCALES+=("$1"); shift ;;
         esac
     done
     [[ -f "$SETUP_HOOK" && -f "$CAPTURE_HOOK" && "$CAPTURE_DATE" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ && "$CAPTURE_TIME" =~ ^[0-2][0-9]:[0-5][0-9]$ ]] || usage
     (( ${#LOCALES[@]} )) || usage
-}
-
-# With a copy, stop before anything starts when a hook names win11 outside a comment: it would then
-# change the real win11, which another project may be using.
-refuse_hooks_naming_win11() {
-    local hook
-    [[ "$CAPTURE_VM" != win11 ]] || return 0
-    for hook in "$SETUP_HOOK" "$CAPTURE_HOOK" ${TEARDOWN_HOOK:+"$TEARDOWN_HOOK"}; do
-        if grep -vE '^[[:space:]]*#' "$hook" | grep -E '(^|[^[:alnum:]_-])win11([^[:alnum:]_-]|$)' >/dev/null; then
-            echo "capture-locales.sh: $hook names win11 itself; make it use \"\$APP_TEST_VM\" to capture on $CAPTURE_VM" >&2
-            exit 1
-        fi
-    done
 }
 
 # Start the throwaway session, unless the caller started one. Returns with SSH answering.
@@ -95,7 +74,7 @@ start_session() {
     else
         WINDOWS_VM_SESSION_VGA="${CAPTURE_SESSION_VGA:-none}" \
             WINDOWS_VM_SESSION_ARGS="${CAPTURE_SESSION_ARGS:-$DEFAULT_SESSION_ARGS}" \
-            "$VM_DIR/remote.sh" session-start "$CAPTURE_VM"
+            "$VM_DIR/remote.sh" session-start win11
         OWN_SESSION=1
     fi
     app_test_wait 20
@@ -110,7 +89,7 @@ end_session() {
     fi
     if (( OWN_SESSION )); then
         log "ending the session"
-        "$VM_DIR/remote.sh" session-end "$CAPTURE_VM" || true
+        "$VM_DIR/remote.sh" session-end win11 || true
     fi
 }
 
@@ -192,9 +171,9 @@ run_capture_hook() {
     export -f log wait_desktop prepare_desktop
     LOCALE="$1" APP_TEST_OWNER="$APP_TEST_OWNER" bash -Eeuo pipefail -c '
         source "$1"
-        app_test_use "$3"
+        app_test_use win11
         source "$2"
-    ' capture-hook "$HERE/app-test.sh" "$CAPTURE_HOOK" "$CAPTURE_VM"
+    ' capture-hook "$HERE/app-test.sh" "$CAPTURE_HOOK"
 }
 
 # One language: switch, prepare, run the app's capture hook, and keep a full-screen look for review.
@@ -219,19 +198,16 @@ main() {
     parse_args "$@"
     # shellcheck source=/dev/null
     source "$HERE/app-test.sh"
-    app_test_use "$CAPTURE_VM"
+    app_test_use win11
     if [[ -z "$(_app_test_lock_holder)" ]]; then
-        echo "capture-locales.sh: take app_test_lock first; this changes $CAPTURE_VM" >&2
+        echo "capture-locales.sh: take a copy first: app_test_use win11, then app_test_lock" >&2
         exit 1
     fi
-    # "win11-copy" became the copy this run holds.
-    CAPTURE_VM="$APP_TEST_VM"
-    refuse_hooks_naming_win11
     mkdir -p "$CAPTURE_OUT"
     # Hooks that call other windows-build-tools-based scripts (an app's own VM helpers) find this
     # checkout through WINDOWS_BUILD_TOOLS.
     WINDOWS_BUILD_TOOLS="${WINDOWS_BUILD_TOOLS:-$(cd "$VM_DIR/.." && pwd)}"
-    export CAPTURE_DATE CAPTURE_TIME CAPTURE_OUT WINDOWS_BUILD_TOOLS
+    export CAPTURE_DATE CAPTURE_TIME CAPTURE_OUT WINDOWS_BUILD_TOOLS APP_TEST_VM APP_TEST_OWNER
 
     trap end_session EXIT
     # Name the failing command and where it is, including inside the hooks (set -E carries this into

@@ -1,33 +1,34 @@
 #!/usr/bin/env bash
-# Run a test VM (Windows, Linux or the Android one) on the Proxmox server and reach it from WSL through an
-# SSH tunnel on fixed loopback ports, so `ssh win11`, the build bridge, vm/app-test and adb always
-# find it at the same address. From the repo root:
-#   vm/remote.sh up [vm]         # checks, start the VM, open the tunnel
-#   vm/remote.sh down [vm]       # shut the guest down cleanly, close the tunnel
-#   vm/remote.sh tunnel [vm]     # open the tunnel only (the VM is already running)
+# Run a test VM (Windows, Linux or the Android one) on the Proxmox server and reach it through an SSH
+# tunnel on fixed loopback ports, so the build bridge, vm/app-test and adb always find it at the same
+# address. From the repo root:
+#   vm/remote.sh session-start <vm>   # throwaway session: create a Windows copy, or snapshot linux or android; start it
+#   vm/remote.sh session-end <vm>     # delete the copy, or roll the disk and settings back
+#   vm/remote.sh up <vm>         # checks, start the VM, open the tunnel
+#   vm/remote.sh down <vm>       # shut the guest down cleanly, close the tunnel
+#   vm/remote.sh tunnel <vm>     # open the tunnel only (the VM is already running)
 #   vm/remote.sh status [vm]     # VM state, the server's free memory and disk, the tunnel
-#   vm/remote.sh session-start [vm]   # throwaway session: snapshot the stopped VM, then up
-#   vm/remote.sh session-end [vm]     # down, then roll the disk and settings back
-#   vm/remote.sh running [vm]    # exit 0 when the VM runs
+#   vm/remote.sh running <vm>    # exit 0 when the VM runs
 #   vm/remote.sh screendump <vm> <local.ppm>   # whole screen through the QEMU monitor (for
 #                                               # android, the Debian console; use adb screencap)
-#   vm/remote.sh copies          # the master image's age and who uses the temporary copies
-#   vm/remote.sh master-refresh  # remake the master image from win11 (after Windows or tool updates)
-# <vm> is win11 (the build and Store-capture VM, and the default), win11-copy1 or win11-copy2 (its
-# temporary copies, for when it is busy: session-start creates one and session-end deletes it; see
-# vm/win11-copies.sh), win10, linux (an Ubuntu desktop,
-# set up by vm/linux/guest-setup.sh), or android (the emulator VM; its setup and adb use are in
-# /development/android-vm/README.md).
+#   vm/remote.sh copies          # the Windows templates' age and who uses their copies
+#   vm/remote.sh template-update win11|win10    # open an update of a template (Windows or tool updates)
+#   vm/remote.sh template-finish win11|win10    # make the update the new template
+#   vm/remote.sh template-discard win11|win10   # drop the update
+# <vm> is win11 (the default) or win10: the temporary copy this run holds (app_test_lock in
+# vm/app-test/app-test.sh takes one; win11 and win10 themselves are templates that never run, see
+# vm/copies.sh); or linux (an Ubuntu desktop, set up by vm/linux/guest-setup.sh), or android (the emulator
+# VM; its setup and adb use are in /development/android-vm/README.md).
 #
 # The guests are ordinary Proxmox VMs (qm), on the server's private NAT bridge (vmbr1) with fixed
 # addresses and no public ports: only this tunnel, through the server's own SSH, reaches them. They
-# start only on demand and are excluded from the server's nightly backup. (Until December 11, 2026
-# the Windows ones ran as dockurr/windows containers on the home server; these VMs were made from those disks.)
+# start only on demand and are excluded from the server's nightly backup; template-finish backs up a new
+# template itself. (Until December 11, 2026 the Windows ones ran as dockurr/windows containers on the
+# home server; the templates come from those disks.)
 #
-# A throwaway session replaces QEMU's -snapshot: session-start takes a Proxmox snapshot of the stopped
-# VM, and session-end shuts it down and rolls back to it, settings included, so whatever the session
-# wrote is gone. It survives guest restarts, so a session can switch display languages
-# (vm/app-test/capture-locales.sh does).
+# For linux and android, session-start takes a Proxmox snapshot of the stopped VM, and session-end shuts
+# it down and rolls back to it, settings included. Any session survives guest restarts, so it can switch
+# display languages (vm/app-test/capture-locales.sh does).
 #
 # Settings: WINDOWS_VM_PROXMOX_SSH_HOST (default proxmox) is the SSH alias of the Proxmox server, which
 # must log in as root (qm needs it).
@@ -44,63 +45,44 @@ SERVER_MIN_DISK_GB=40
 SERVER_STORAGE_PATH=/var/lib/vz
 SESSION_SNAPSHOT=apptest-session
 
-# shellcheck source=win11-copies.sh
-source "$VM_DIR/win11-copies.sh"
+# shellcheck source=copies.sh
+source "$VM_DIR/copies.sh"
 
 # Set the settings for one VM: its name (which the build lock, known_hosts files and app-test use),
 # Proxmox VMID, address on the private bridge, and tunnel forwards as "local port:guest port".
 use_vm() {
-    case "${1:-win11}" in
-        win11)
-            NAME=win11
-            VMID=110
-            GUEST_IP=10.77.0.110
-            FORWARDS=(2229:22 3389:3389)
-            ;;
-        win11-copy1)
-            NAME=win11-copy1
-            VMID=122
-            GUEST_IP=10.77.0.122
-            FORWARDS=(2241:22 3391:3389)
-            ;;
-        win11-copy2)
-            NAME=win11-copy2
-            VMID=123
-            GUEST_IP=10.77.0.123
-            FORWARDS=(2242:22 3392:3389)
-            ;;
-        win11-master-new)
-            # Only master-refresh uses this, once, while it holds win11's lock and address.
-            [[ -n "${MASTER_NEW:-}" ]] || { echo "remote.sh: win11-master-new is internal" >&2; exit 2; }
-            NAME=win11-master-new
-            VMID=$MASTER_NEW
-            GUEST_IP=10.77.0.110
-            FORWARDS=(2243:22)
-            ;;
-        win10)
-            NAME=win10
-            VMID=111
-            GUEST_IP=10.77.0.111
-            FORWARDS=(2230:22 3390:3389)
-            ;;
+    case "$1" in
+        win11-copy1) use_windows_vm 122 2241 3391 ;;
+        win11-copy2) use_windows_vm 123 2242 3392 ;;
+        win11-copy3) use_windows_vm 124 2243 3393 ;;
+        win10-copy1) use_windows_vm 125 2244 3394 ;;
+        win10-copy2) use_windows_vm 126 2245 3395 ;;
+        win11-update) use_windows_vm 120 2246 3396 ;;
+        win10-update) use_windows_vm 121 2247 3397 ;;
         linux)
-            NAME=linux
             VMID=113
             GUEST_IP=10.77.0.113
             FORWARDS=(2232:22)
             ;;
         android)
-            NAME=android
             VMID=112
             GUEST_IP=10.77.0.112
             FORWARDS=(2231:22 5555:5555)
             ;;
         *)
-            echo "remote.sh: unknown VM '$1' (win11, win11-copy1, win11-copy2, win10, linux or android)" >&2
+            echo "remote.sh: unknown VM '$1' (win11, win10, linux or android)" >&2
             exit 2
             ;;
     esac
+    NAME="$1"
     TUNNEL_SOCKET="$TUNNEL_DIR/tunnel-$NAME.sock"
+}
+
+# A Windows copy or update VM: its number is also the last part of its address (vm/oem/guest-address.ps1).
+use_windows_vm() {
+    VMID=$1
+    GUEST_IP=10.77.0.$1
+    FORWARDS=("$2:22" "$3:3389")
 }
 
 # Run a command on the Proxmox server.
@@ -129,6 +111,10 @@ check_can_start() {
 
     memory_mb=$(server "qm config $VMID" | awk '/^memory:/ { print $2 }')
     available=$(server free -m | awk '/^Mem:/ { print $7 }')
+    # Copies that only wait for a next build give way.
+    while (( available - memory_mb < SERVER_RESERVE_MB )) && drop_idle_copy; do
+        available=$(server free -m | awk '/^Mem:/ { print $7 }')
+    done
     if (( available - memory_mb < SERVER_RESERVE_MB )); then
         echo "remote.sh: $SSH_HOST has $available MB available; $NAME needs $memory_mb MB and the server keeps $SERVER_RESERVE_MB MB for its other guests" >&2
         exit 1
@@ -143,7 +129,7 @@ check_can_start() {
 
 # Open the SSH tunnel in the background, once; a tunnel that is already open is reused. The session
 # runs a loop on the server that ends when the VM stops, so the tunnel closes with it, whoever
-# stopped it. An open tunnel is how the build bridge and app-test tell that the VM is up.
+# stopped it.
 open_tunnel() {
     local forward args=()
 
@@ -264,11 +250,10 @@ cmd_status() {
     else
         echo "tunnel: closed"
     fi
-    if server "qm listsnapshot $VMID" | grep -q " $SESSION_SNAPSHOT "; then
+    if is_copy "$NAME"; then
+        echo "throwaway session: open (session-end deletes this copy)"
+    elif server "qm listsnapshot $VMID" | grep -q " $SESSION_SNAPSHOT "; then
         echo "throwaway session: open (session-end rolls it back)"
-    fi
-    if [[ "$NAME" == win11 ]]; then
-        cmd_copies_status
     fi
     server "free -m | awk '/^Mem:/ { print \"server memory available: \" \$7 \" MB\" }'; df -h --output=avail $SERVER_STORAGE_PATH | tail -1 | sed 's|^ *|server disk free for $SERVER_STORAGE_PATH: |'"
 }
@@ -281,27 +266,48 @@ cmd_screendump() {
     server "rm -f $remote"
 }
 
-main() {
-    local command="${1:-}"
+usage() {
+    echo "usage: vm/remote.sh up|down|tunnel|status|session-start|session-end|running [win11|win10|linux|android]" >&2
+    echo "       vm/remote.sh copies" >&2
+    echo "       vm/remote.sh template-update|template-finish|template-discard win11|win10" >&2
+    echo "       vm/remote.sh screendump win11|win10|linux|android <out.ppm>" >&2
+    exit 2
+}
 
-    use_vm "${2:-win11}"
+main() {
+    local command="${1:-}" vm="${2:-win11}" copy
+
+    # Phase 1: commands about the templates, not about one VM.
+    case "$command" in
+        copies) cmd_copies_status; return ;;
+        template-update|template-finish|template-discard)
+            is_system "${2:-}" || usage
+            "cmd_${command/-/_}" "$2"
+            return
+            ;;
+    esac
+
+    # Phase 2: win11 and win10 mean the copy this run holds.
+    if is_system "$vm"; then
+        copy=$(held_copy "$vm")
+        if [[ -z "$copy" ]]; then
+            explain_template "$command" "$vm"
+            return
+        fi
+        vm=$copy
+    fi
+
+    use_vm "$vm"
     case "$command" in
         up) cmd_up ;;
         down) cmd_down ;;
         tunnel) open_tunnel ;;
         status) cmd_status ;;
-        copies) cmd_copies_status ;;
-        master-refresh) cmd_master_refresh ;;
         session-start) if is_copy "$NAME"; then cmd_copy_start; else cmd_session_start; fi ;;
         session-end) if is_copy "$NAME"; then cmd_copy_end; else cmd_session_end; fi ;;
         running) [[ "$(vm_state)" == running ]] ;;
         screendump) cmd_screendump "${3:?screendump needs an output path}" ;;
-        *)
-            echo "usage: vm/remote.sh up|down|tunnel|status|session-start|session-end|running [win11|win11-copy1|win11-copy2|win10|linux|android]" >&2
-            echo "       vm/remote.sh copies|master-refresh" >&2
-            echo "       vm/remote.sh screendump win11|win11-copy1|win11-copy2|win10|linux|android <out.ppm>" >&2
-            exit 2
-            ;;
+        *) usage ;;
     esac
 }
 

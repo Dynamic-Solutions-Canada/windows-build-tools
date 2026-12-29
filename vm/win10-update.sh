@@ -9,8 +9,8 @@
 # Security Updates, so every patched Windows 10 PC is at this build or later. Later ESU updates need
 # an ESU licence this unactivated guest cannot have.
 #
-# Usage, from the repo root, with win10 running and nothing else using it:
-#   vm/win10-update.sh
+# Usage, from the repo root, inside a template update, which it changes:
+#   vm/remote.sh template-update win10 && vm/win10-update.sh && vm/remote.sh template-finish win10
 # Takes roughly an hour: a 730 MB download (kept for re-runs), the install, and a long first reboot.
 set -euo pipefail
 
@@ -24,7 +24,7 @@ MSU="$CACHE/windows10.0-kb5066791-x64.msu"
 
 # shellcheck source=app-test/app-test.sh
 source "$(dirname "${BASH_SOURCE[0]}")/app-test/app-test.sh"
-app_test_use win10
+app_test_use win10-update
 
 # Print the guest's build as "<CurrentBuild>.<UBR>", or nothing while SSH is unreachable.
 guest_build() {
@@ -37,8 +37,8 @@ guest_build() {
 }
 
 # Phase 1: confirm the guest is up and still needs the update.
-"$(dirname "${BASH_SOURCE[0]}")/remote.sh" running win10 ||
-    { echo "win10-update: start it first: vm/remote.sh up win10" >&2; exit 1; }
+"$(dirname "${BASH_SOURCE[0]}")/remote.sh" running win10-update ||
+    { echo "win10-update: open an update first: vm/remote.sh template-update win10" >&2; exit 1; }
 app_test_wait 15
 before=$(guest_build)
 if (( ${before#*.} >= TARGET_UBR )) && [[ "${before%%.*}" == "$TARGET_BUILD" ]]; then

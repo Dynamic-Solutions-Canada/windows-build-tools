@@ -1,4 +1,4 @@
-"""Run a bridge build inside the win11 VM over key-only SSH.
+"""Run a bridge build inside a temporary copy of the win11 VM (vm_copies.py) over key-only SSH.
 
 The VM has no view of the WSL checkout, so this transport snapshots the source on
 the Linux side, streams it into the VM user's TEMP/WindowsAppBuilds, runs the same
@@ -33,38 +33,16 @@ RETURNED_FILES = ('build.log', 'console.log', 'result.json')
 DEFAULT_VM = 'win11'
 
 
-def _vm_running():
-    """True when win11 is up on the Proxmox server, as vm/remote.sh's tunnel shows.
-
-    vm/remote.sh opens an SSH tunnel to the VM when it starts it, and the tunnel closes by itself when
-    the VM stops, so an open tunnel is the VM's own "up" signal. The check asks only the local SSH
-    control socket: builds on a machine with no VM make no network call. Any failure, or no answer
-    within 10 seconds, counts as not running.
-    """
-    cache = os.environ.get('XDG_CACHE_HOME') or os.path.join(os.path.expanduser('~'), '.cache')
-    socket = os.path.join(cache, 'windows-build-tools', f'tunnel-{DEFAULT_VM}.sock')
-    if not os.path.exists(socket):
-        return False
-    try:
-        return subprocess.run(['ssh', '-S', socket, '-O', 'check', 'placeholder'],
-                              capture_output=True, timeout=10).returncode == 0
-    except (OSError, subprocess.TimeoutExpired):
-        return False
-
-
 def vm_host():
-    """Return the SSH destination for the VM, or None when the VM transport does not apply.
+    """Return the VM a build here goes to, or None when the VM transport does not apply.
 
-    WINDOWS_BUILD_VM selects a destination explicitly. Otherwise a running win11
-    VM is used automatically, so projects need no extra setting. win11 is never
-    started here: starting it reserves memory and is the caller's decision. While another run holds
-    win11's lock it counts as present even if it is stopped at that moment (a test session restarts
-    it), since run() can then queue or use a temporary copy.
+    WINDOWS_BUILD_VM selects an SSH destination explicitly. Otherwise it is win11, meaning a temporary copy
+    of that template, on every machine set up for the VMs. Nothing is started here and no server is asked.
     """
     explicit = os.environ.get('WINDOWS_BUILD_VM')
     if explicit:
         return explicit
-    return DEFAULT_VM if _vm_running() or build_lock.current_holder(f'vm-{DEFAULT_VM}') else None
+    return DEFAULT_VM if vm_copies.available() else None
 
 
 def forced_vm_host(requested):
@@ -73,7 +51,7 @@ def forced_vm_host(requested):
     requested: the bridge's --vm flag. Setting WINDOWS_BUILD_VM forces it too, even on a machine
     with host build tools (pwsh.exe on the WSL path): a destination that was named but silently
     ignored would build somewhere the caller did not ask for. --vm without WINDOWS_BUILD_VM needs
-    the win11 VM running, and raises a RuntimeError saying how to start it.
+    a machine set up for the VMs, and raises a RuntimeError otherwise.
     """
     host = vm_host()
     if os.environ.get('WINDOWS_BUILD_VM'):
@@ -81,8 +59,8 @@ def forced_vm_host(requested):
     if not requested:
         return None
     if host is None:
-        raise RuntimeError('--vm needs the win11 VM running (/development/windows-build-tools/vm/remote.sh up) '
-                           'or WINDOWS_BUILD_VM naming an SSH destination')
+        raise RuntimeError(f'--vm needs the test VMs set up on this machine ({vm_copies.VM_SETTINGS}, see the '
+                           'windows-build-tools README) or WINDOWS_BUILD_VM naming an SSH destination')
     return host
 
 
@@ -246,17 +224,16 @@ def run(args, repo, config, snapshot_source, scripts_dir, signing=None):
         if args.dev or args.install:
             version_floor = _version_floor(repo, config['version_file'], described[1] if described else None)
 
-    # Queue behind other runs on this VM only; local Windows builds use their own lock. A busy win11
-    # may be replaced by a temporary copy, but a destination the caller named is used as named.
-    if os.environ.get('WINDOWS_BUILD_VM'):
-        lease = vm_copies.Lease(host, build_lock.acquire(f'vm-{host}', repo, no_wait=args.no_wait))
+    # Every build gets a temporary copy to itself, but a destination the caller named is used as named.
+    if host == DEFAULT_VM:
+        lease = vm_copies.acquire_build_vm(repo, no_wait=args.no_wait)
     else:
-        lease = vm_copies.acquire_build_vm(repo, _vm_running, no_wait=args.no_wait)
+        lease = vm_copies.Lease(host, build_lock.acquire(f'vm-{host}', repo, no_wait=args.no_wait))
     try:
         code, output = _build(lease.host, args, repo, config, snapshot_source, scripts_dir, signing, version_floor)
-        # A copy has nothing left to do; win11 stays held through the install, as before.
-        if lease.is_copy:
-            lease.release()
+        # The build is done with the copy, which stays up for a next build. After 255, SSH's own error, it
+        # may not be usable, and an exception skips this: the copy is then deleted below.
+        lease.release(keep_running=code != 255)
         if code == 0 and args.install:
             code = remote_install.install(args, repo, config, scripts_dir, output)
         return code
@@ -267,7 +244,7 @@ def run(args, repo, config, snapshot_source, scripts_dir, signing=None):
 def _build(host, args, repo, config, snapshot_source, scripts_dir, signing, version_floor):
     """Build in the VM this run holds, and return (exit code, output folder).
 
-    host: win11, a temporary copy or the named destination; version_floor: the version a dev build
+    host: a temporary copy or the named destination; version_floor: the version a dev build
     must exceed, or None. The other arguments are run()'s.
     """
     if args.platform is None:

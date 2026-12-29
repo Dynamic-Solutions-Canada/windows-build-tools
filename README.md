@@ -62,7 +62,7 @@ Overlapping runs have failed with `UtilAcceptVsock ... accept4 failed 110` from
 `pwsh.exe`. A queued run prints `Waiting for another windows-build run on local
 (pid N, repo X)` and starts by itself when the lock is free. Pass `--no-wait`
 (`npm run verify:desktop -- --no-wait`) to fail at once instead. The local host and
-each VM have separate locks (a run that finds `win11` busy may use a [temporary copy](#temporary-copies-of-win11)) under `~/.cache/windows-build-tools/`. The lock is
+each [temporary VM copy](#windows-test-vms) have separate locks under `~/.cache/windows-build-tools/`. The lock is
 released when the run exits for any reason, including a crash or `kill -9`, so
 there is never a stale lock to delete. Do not write `pgrep` wait loops around these
 commands; just run them, and they will queue.
@@ -110,87 +110,87 @@ the matching guide when performing that task. These are repository task guides, 
 automatically registered slash commands. Follow project release guides for releases,
 and leave changes uncommitted unless a commit is explicitly requested.
 
-## win11 VM (when this PC has no Windows build tools)
+## Windows test VMs
 
-The test VMs run on the Proxmox server (ssh alias `proxmox`, logging in as root, which `qm` needs) as ordinary Proxmox VMs, `win11` (VM 110, 8 GB, 8 cores) and `win10` (VM 111, below), the same names the scripts, the build lock, the SSH aliases and the saved host keys use. `win11` builds and takes Store screenshots, and `win10` tests on Windows 10. The same script also runs `linux` (VM 113, the [Linux desktop test VM](#linux-desktop-test-vm) below) and `android` (VM 112), the shared Android emulator VM, documented in `/development/android-vm/README.md`. (They were called `windows-dev` and `windows10-test` until December 11, 2026.) They start on demand and are stopped after use. `vm/remote.sh` starts one with `qm` and opens an SSH tunnel through the server, so WSL always reaches it at the same loopback addresses: SSH `127.0.0.1:2229` (key-only, alias `win11` in `~/.ssh/config`) and RDP `127.0.0.1:3389`. The build bridge and `vm/app-test` need no setting: an open tunnel is how they tell the VM is up, and they connect to the same port. The guest's local account password is in `~/.secrets/windows-build-tools/test-vms/vm.env`, outside version control; SSH uses keys, not the password. Windows is unactivated, which is enough for building and testing.
+The test VMs run on the Proxmox server (ssh alias `proxmox`, logging in as root, which `qm` needs). `win11` (VM 110) builds, takes Store screenshots and tests on Windows 11; `win10` (VM 111, [below](#windows-10-22h2-test-vm)) tests on Windows 10. Both are **templates**: they never run. Every build and every test session gets a **temporary copy** that shares the template's disk, stores only its own changes, and is deleted after use. So jobs do not wait for each other or see each other's leftovers, and nothing done in a copy lasts. The same script also runs two ordinary VMs, `linux` (VM 113, the [Linux desktop test VM](#linux-desktop-test-vm)) and `android` (VM 112, `/development/android-vm/README.md`).
 
-```bash
-vm/remote.sh up        # refuses when the server is short of memory or disk
-npm run verify:desktop
-vm/remote.sh down      # clean guest shutdown, then the tunnel closes
-vm/remote.sh status    # VM state, the server's free memory and disk, the tunnel
-```
+| Template | Copies | Each copy |
+|---|---|---|
+| `win11` (VM 110) | `win11-copy1` to `win11-copy3` (VMs 122 to 124) | 8 GB, 6 cores |
+| `win10` (VM 111) | `win10-copy1`, `win10-copy2` (VMs 125, 126) | 4 GB, 4 cores |
 
-The guests sit on the server's private NAT bridge (`vmbr1`, 10.77.0.0/24) at fixed addresses set inside Windows, 10.77.0.110 and 10.77.0.111, since that bridge has no DHCP. Nothing is published on the server's public address: only the tunnel through the server's own SSH reaches them. `up` refuses when starting the VM would leave the server less than 4 GB of memory for its other guests (it had about 42 GB available with both test VMs stopped in December 2026), or when its image storage has less than 40 GB free. The tunnel closes by itself when the VM stops, whoever stopped it. These VMs, `linux` and `android` are excluded from the server's nightly backup job (`pbs-guests`), so a broken guest is rebuilt, not restored; each keeps an `as-copied` Proxmox snapshot of its disk exactly as it arrived from the home server. That state predates the guest's fixed address and UTC clock setting, so after a rollback to it the tunnel cannot reach the guest until those are set again from the console; it is a last resort, not a restore point. Delete it with `qm delsnapshot <id> as-copied` once the copies have proved themselves, since it holds every block changed since.
+**Builds** need no preparation: run the build, and it makes a copy or uses the one the last build left running. There is no `up` or `down` for them.
 
-History: until December 11, 2026 these guests ran as `dockurr/windows` containers on the home server, which had too little memory to spare (one VM barely fit, and captures waited hours for room) and ran from a spinning disk. The Proxmox VMs were made from byte-for-byte copies of those disks, then the home server's containers and disks were removed. On Proxmox, WSL 2 runs in `win11` with the server's default Windows CPU settings (`cpu: host` plus Proxmox's Hyper-V enlightenments and `hv-tlbflush`), and a Store capture takes about a third of the time it took there.
-
-### Temporary copies of win11
-
-When `win11` is busy, a job can use a temporary copy of it, `win11-copy1` or `win11-copy2` (VMs 122 and 123, 10.77.0.122 and 10.77.0.123, 8 GB and 6 cores each). A copy starts from a clean master image, not from whatever `win11` holds at that moment, and is deleted after use.
-
-**Builds** choose by themselves, with the same commands. `win11` is used when it is free. Behind another build, a run waits up to 2 minutes, since builds take about a minute. Behind a test session, or after those 2 minutes, it creates a copy, builds there and deletes it. When both copies are in use, or the server has no room, it queues for whichever is free first and says why. `--no-wait` still never queues: it uses a free copy or fails. A build sent to a named VM with `WINDOWS_BUILD_VM` always uses that one. `win11` itself is still never started automatically.
-
-**Test sessions** ask for a copy, because projects' scripts name `win11`:
+**Test sessions** take a copy first. From then on `win11` (or `win10`) means that copy, in every command and later shell of the same run:
 
 ```bash
 source vm/app-test/app-test.sh
-app_test_use win11-copy                  # in later shells this finds the copy this run holds
-app_test_lock                            # takes a free copy and prints its name; waits when both are in use
-vm/remote.sh session-start "$APP_TEST_VM"   # creates and starts it; session hardware settings work as usual
+app_test_use win11
+app_test_lock                      # takes a free copy; waits when all are in use
+vm/remote.sh session-start win11   # creates and starts it (`up` does the same)
 app_test_wait 10
-# ... test as on win11 ...
-vm/remote.sh session-end "$APP_TEST_VM"     # deletes it
-app_test_unlock                          # also deletes it, if session-end was skipped
+# ... test; copy results out, since the copy is deleted ...
+vm/remote.sh session-end win11     # deletes it
+app_test_unlock                    # also deletes it, if session-end was skipped
 ```
 
-For Store captures, take the copy the same way, then pass `--vm win11-copy` to `capture-locales.sh`. The project's hooks must use `$APP_TEST_VM` rather than the name `win11`; hooks that name it are refused. A copy belongs to the run that took it (`APP_TEST_OWNER`, by default the repository folder's name, so two sessions in one folder need different ones); `up`, `down`, `session-start` and `session-end` refuse everyone else's.
+A run is named by `APP_TEST_OWNER`, by default the repository folder's name, so two sessions in one folder need different ones. Every command refuses another run's copy.
 
 | Limit | Value | When it is reached |
 |---|---|---|
-| Copies at once | 2 | Jobs queue |
-| Memory | 8 GB a copy, with 4 GB left over and `win11`'s 8 GB kept back while it is stopped | The job says so and queues; `session-start` waits |
-| Disk | 40 GB must stay free | The same |
+| Copies at once | 3 of `win11`, 2 of `win10` | Jobs queue, and say so |
+| A build's copy kept for the next build | 10 minutes, and only while it is under 2 hours old | It is deleted; the next build makes a new one. It also gives way when a test or another VM needs the room |
+| Server memory | 4 GB must be left over | Jobs queue and say why |
+| Server disk | 40 GB must stay free | The same |
 | Test session | 180 minutes; set `APP_TEST_LOCK_MINUTES` before `app_test_lock` | The copy is deleted, with any work left in it |
 | Any copy | 210 minutes from its creation, or a longer test session's own length plus 30 | A timer on the server deletes it, even when this machine is off |
 
-When a job is killed, a background process here (`vm_copies.py keeper`) deletes its copy within seconds; its log is `~/.cache/windows-build-tools/keeper-<copy>.log`. Only VMs 122 and 123 can be deleted as copies, and only when the name and marker in the VM's settings match too (`vm/copy-server.sh`).
+`--no-wait` makes a build fail instead of queueing. When a job is killed, a background process here (`vm_copies.py keeper`) deletes its copy within seconds; its log is `~/.cache/windows-build-tools/keeper-<copy>.log`. `vm/copy-server.sh` deletes only the numbers it knows, and only when the name and marker in the VM's settings match too. `vm/remote.sh copies` shows the templates' age and who uses the copies.
 
-**The master image** (VM 120 or 121) is a Proxmox template: it never runs, and copies share its disk. After updating Windows or the build tools in `win11`, remake it:
+A copy is created in about 8 seconds and answers after about 50.
+
+### Updating a template
+
+Windows updates, tool updates and anything else that must last go into the template:
 
 ```bash
-vm/remote.sh down             # win11 must be stopped, with no session open
-vm/remote.sh master-refresh   # holds win11's lock throughout
-vm/remote.sh copies           # the master's age, and who uses the copies
+vm/remote.sh template-update win11    # a full, separate copy (win11-update, VM 120), started
+# change it: app_test_use win11-update, app_test_wait 10, app_test_ssh ...; or RDP to 127.0.0.1:3396 (win10: 3397)
+vm/remote.sh template-finish win11    # backs it up and makes it the new template
+vm/remote.sh template-discard win11   # or drop it
 ```
 
-A refresh reads `win11` and changes nothing in it. The new image starts once to be set up: `vm/oem/guest-address.ps1` replaces the fixed address with a startup task that takes each copy's address from its network card. The old master stays until the new one works and no copy uses it. `status` and `copies` say so when the master is over 30 days old.
+Copies can still be made from the current template during an update, which has no time limit and holds its memory until it is finished or discarded. `template-finish` runs `vm/oem/guest-address.ps1`, shuts the VM down and backs it up to `pbs-guests`, where the backup server removes old ones by its own rule. It then waits until no copy is in use, holds new ones back for about a minute, and replaces the template under the same number. It is safe to run again after a failure. To restore a backup, use `qmrestore` to VM 120 (121 for `win10`), then `template-finish`. The nightly backup job leaves these VMs out. `copies` says so when a template is over 30 days old.
 
-Measured on 2026-12-29: a copy is created in about 8 seconds and answers after about 50, also with two starting at once, and is deleted in about 5. A refresh held `win11` for 106 seconds. The master takes 44 GB of disk, and a copy wrote about 1 GB during a build.
+### How they are reached
 
-**Licensing:** `win11` is not activated, and neither are copies. Microsoft's Windows 11 terms ask for a separate licence for each virtual machine and for activation. Take that into account before relying on them. VMs 120 to 123 are excluded from the nightly backup job.
+The guests sit on the server's private NAT bridge (`vmbr1`, 10.77.0.0/24), which has no DHCP: at each start `guest-address.ps1` sets the address from the VM's network card, 10.77.0.122 for VM 122. Nothing is published on the server's public address. `vm/remote.sh` opens an SSH tunnel through the server's own SSH, which closes by itself when the VM stops, and gives each VM its own loopback ports for SSH (key only) and RDP. The build bridge and `vm/app-test` know the ports. Copies have their template's SSH host key, checked against `~/.ssh/known_hosts_win11` and `known_hosts_win10`. The guests' local account password is in `~/.secrets/windows-build-tools/test-vms/vm.env`, outside version control.
+
+**Licensing:** neither template is activated, and neither are copies. Microsoft's Windows terms ask for a separate licence for each virtual machine and for activation. Take that into account before relying on them.
+
+History: the templates come from `dockurr/windows` containers that ran on the home server until December 11, 2026, then ran as ordinary VMs here until December 29, 2026.
 
 ### Throwaway sessions
 
-`vm/remote.sh session-start` takes a Proxmox snapshot of the stopped VM and starts it; `vm/remote.sh session-end` shuts it down and rolls the disk and the VM's settings back, so nothing the session did remains. A session survives guest restarts, so it can enable Windows features that need one, or switch display languages. For session-only hardware, set `WINDOWS_VM_SESSION_VGA` (for example `none`) and `WINDOWS_VM_SESSION_ARGS` (raw QEMU arguments, shell-quoted) for `session-start`; the rollback removes them. Store screenshots at 200% use a 3840 x 2160 display and a sound card that way (QEMU 9.2 there has no `outputs` property, so the monitor keeps a generic name); `vm/app-test/capture-locales.sh` sets both:
+For Windows, a session is a [temporary copy](#windows-test-vms). For `linux` and `android`, `vm/remote.sh session-start` takes a Proxmox snapshot of the stopped VM and starts it, and `session-end` shuts it down and rolls the disk and settings back. Either way nothing the session did remains. A session survives guest restarts, so it can enable Windows features that need one, or switch display languages. For session-only hardware, set `WINDOWS_VM_SESSION_VGA` (for example `none`) and `WINDOWS_VM_SESSION_ARGS` (raw QEMU arguments, shell-quoted) for `session-start`. Store screenshots at 200% use a 3840 x 2160 display and a sound card that way (QEMU 9.2 there has no `outputs` property, so the monitor keeps a generic name); `vm/app-test/capture-locales.sh` sets both:
 
 ```bash
 WINDOWS_VM_SESSION_VGA=none \
 WINDOWS_VM_SESSION_ARGS="-device '{\"driver\":\"virtio-vga\",\"xres\":3840,\"yres\":2160}' -audiodev none,id=snd0 -device ich9-intel-hda,id=hda0 -device hda-output,audiodev=snd0,bus=hda0.0" \
-    vm/remote.sh session-start
+    vm/remote.sh session-start win11
 # ... work in the session ...
-vm/remote.sh session-end
+vm/remote.sh session-end win11
 ```
 
-Enable WSL 2 (Virtual Machine Platform) only inside a session, so the base disk stays without Hyper-V. Hold the build lock (`app_test_lock`) for sessions on `win11`. When it is busy, use a [temporary copy](#temporary-copies-of-win11).
+Enable WSL 2 (Virtual Machine Platform) only inside a session, so the template stays without Hyper-V.
 
 ### Keeping the guests small
 
-Both guests' disks are qcow2 files that grow as Windows writes and shrink only when the guest trims freed space, which the VMs pass through (`discard=on`). A Proxmox snapshot keeps the blocks it holds, so trimming frees space only for writes made after it. `vm/guest-slim.ps1` keeps them small and is safe to re-run: it removes consumer apps and OneDrive, clears caches (temp folders, update downloads, Delivery Optimization, NuGet), turns off hibernation and reserved storage, fixes the page file at 1.5 GB, compresses system files (CompactOS), cleans the component store and trims. It keeps everything builds and app tests use; its header lists what is kept and why, and how to run its steps (Clean, Deep, then Trim after a restart). Run it on a new guest after `guest-toolchain.ps1`, and again whenever the disk has grown. On Windows 10, app removal works only from the desktop session; the header shows how.
+Both templates' disks are qcow2 files that grow as Windows writes and shrink only when the guest trims freed space, which the VMs pass through (`discard=on`). `vm/guest-slim.ps1` keeps them small and is safe to re-run: it removes consumer apps and OneDrive, clears caches (temp folders, update downloads, Delivery Optimization, NuGet), turns off hibernation and reserved storage, fixes the page file at 1.5 GB, compresses system files (CompactOS), cleans the component store and trims. It keeps everything builds and app tests use; its header lists what is kept and why, and how to run its steps (Clean, Deep, then Trim after a restart). Run it in a template update: on a new guest after `guest-toolchain.ps1`, and again whenever the disk has grown. On Windows 10, app removal works only from the desktop session; the header shows how.
 
 ### Building in the VM
 
-When `pwsh.exe` is not on the WSL path and the `win11` VM is running, or whenever the build is asked for the VM explicitly, `vm_transport.py` snapshots the source here, streams it into the guest user's `%TEMP%\WindowsAppBuilds`, runs the same `build-staged.ps1`, copies logs and artifacts back to `.artifacts/windows-build/<build-id>/`, then removes the guest stage. The guest toolchain (PowerShell 7, the .NET SDK band from `global.json`, Visual Studio Build Tools with the C++ workload, ARM64 tools, the UWP build tools and the Windows SDK) is installed by the re-runnable `vm/guest-toolchain.ps1`; see its header for the two commands. To build in the VM on a machine that also has host build tools, pass `--vm` (the VM must be running) or set `WINDOWS_BUILD_VM` to the guest's SSH destination; either one overrides the host tools. The VM is never started automatically: run `vm/remote.sh up` first and `vm/remote.sh down` after.
+When `pwsh.exe` is not on the path and this machine is set up for the VMs (it has the `vm.env` file above), or whenever the build is asked for the VM explicitly, `vm_transport.py` snapshots the source here, streams it into the guest user's `%TEMP%\WindowsAppBuilds`, runs the same `build-staged.ps1`, copies logs and artifacts back to `.artifacts/windows-build/<build-id>/`, then removes the guest stage. The guest toolchain (PowerShell 7, the .NET SDK band from `global.json`, Visual Studio Build Tools with the C++ workload, ARM64 tools, the UWP build tools and the Windows SDK) is installed by the re-runnable `vm/guest-toolchain.ps1`; see its header for the two commands. To build in the VM on a machine that also has host build tools, pass `--vm`, or set `WINDOWS_BUILD_VM` to another Windows machine's SSH destination; either one overrides the host tools.
 
 **Signed builds** never send the private dev signing key to the VM. `stand_in_signing.py` makes a throwaway key with the same subject for each build, so the package gets the right publisher, and then replaces its signature here with the real one using `osslsigncode` (which this machine needs, with `openssl`). It checks who signed the result. A package that cannot be signed is deleted and the build fails. Only `"signing": "shared-dev"` apps are supported. Executables inside the package stay unsigned in these builds, even with `sign_embedded_executables`, because a signature inside a package cannot be replaced afterwards; Windows may therefore forget Little Launcher's tray icon position after a dev update.
 
@@ -198,11 +198,11 @@ When `pwsh.exe` is not on the WSL path and the `win11` VM is running, or wheneve
 
 ### Clock
 
-Both VMs keep Toronto time. Their hardware clocks run in UTC (`localtime: 0`), and both guests have `RealTimeIsUniversal` set so Windows reads them as UTC; `vm/oem/guest-clock.ps1` sets the Eastern time zone and registers a "Clock resync" task that resyncs Windows Time at every boot, logging to `C:\OEM\clock-resync.log`. `app_test_clock` from `vm/app-test/app-test.sh` applies it to a guest again.
+Both systems keep Toronto time. Their hardware clocks run in UTC (`localtime: 0`), and both guests have `RealTimeIsUniversal` set so Windows reads them as UTC; `vm/oem/guest-clock.ps1` sets the Eastern time zone and registers a "Clock resync" task that resyncs Windows Time at every boot, logging to `C:\OEM\clock-resync.log`. `app_test_clock` from `vm/app-test/app-test.sh` applies it to a guest again.
 
 ### Rebuilding a guest
 
-Both guests came from the home server's unattended `dockurr/windows` installs, which ran `vm/oem/install.bat` (SSH and the clock) at the end of setup. To rebuild one on Proxmox: install Windows from Microsoft's ISO with the VirtIO drivers, set the static address and a Private network profile, copy `vm/oem` to `C:\OEM` and run `install.bat` elevated, set `RealTimeIsUniversal`, then run `guest-toolchain.ps1` (Windows 11), the language packs (see "Localized captures") and `guest-slim.ps1`. Before that, write the guest's SSH key list from your own public key; it is git-ignored, and the comment field (user@host) is dropped so nothing personal is copied into the guest:
+Both guests came from the home server's unattended `dockurr/windows` installs, which ran `vm/oem/install.bat` (SSH and the clock) at the end of setup. To rebuild one on Proxmox: open a template update and replace its disk, or create VM 120 (121 for Windows 10) with the name and description marker `vm/copy-server.sh` expects. Install Windows from Microsoft's ISO with the VirtIO drivers, set the VM's own address (10.77.0.120 or 10.77.0.121) and a Private network profile, copy `vm/oem` to `C:\OEM` and run `install.bat` elevated, set `RealTimeIsUniversal`, then run `guest-toolchain.ps1` (Windows 11), the language packs (see "Localized captures") and `guest-slim.ps1`, and end with `template-finish`. Before that, write the guest's SSH key list from your own public key; it is git-ignored, and the comment field (user@host) is dropped so nothing personal is copied into the guest:
 
 ```bash
 cut -d' ' -f1,2 ~/.ssh/id_ed25519.pub > /development/windows-build-tools/vm/oem/administrators_authorized_keys
@@ -212,14 +212,9 @@ cut -d' ' -f1,2 ~/.ssh/id_ed25519.pub > /development/windows-build-tools/vm/oem/
 
 ## Windows 10 22H2 test VM
 
-`win10` (VM 111, 4 GB, 4 cores) runs Windows 10 Pro 22H2 (build 19045, the family's minimum, D-018) for installing and exercising apps there before a release (TEST-9). It is a test machine, not a build host: build on the host or the Windows 11 VM, then install the package in this one. It has the same guest password and SSH key list as `win11`, and `vm/remote.sh ... win10` tunnels SSH to `127.0.0.1:2230` and RDP to `127.0.0.1:3390`. Both VMs can run at once.
+`win10` (VM 111) is Windows 10 Pro 22H2 (build 19045, the family's minimum, D-018), for installing and exercising apps there before a release (TEST-9). It is not for builds: build as usual, then install the package in a `win10` session. It has the same guest password and SSH key list as `win11`, and works the same way (`app_test_use win10`, `app_test_lock`, `vm/remote.sh session-start win10`). Copies of both can run at once.
 
-```bash
-vm/remote.sh up win10
-vm/remote.sh down win10
-```
-
-The original install media was from May 2023 (build 19045.2965), and .NET 9 and later apps fail to start on that build ("Your Windows doesn't fully support CET"). The guest is now at build 19045.6456 (KB5066791, October 2025, the last public Windows 10 update); after a rebuild, run `vm/win10-update.sh` with the VM running and nothing else using it. It installs that update, checked against Microsoft's catalog digest, and reports the build it reached. That is the oldest build a patched user can have; later updates need a paid Extended Security Updates licence this guest cannot have. It takes about an hour, and does nothing once the guest is up to date.
+The original install media was from May 2023 (build 19045.2965), and .NET 9 and later apps fail to start on that build ("Your Windows doesn't fully support CET"). The guest is now at build 19045.6456 (KB5066791, October 2025, the last public Windows 10 update); after a rebuild, run `vm/win10-update.sh` in a template update. It installs that update, checked against Microsoft's catalog digest, and reports the build it reached. That is the oldest build a patched user can have; later updates need a paid Extended Security Updates licence this guest cannot have. It takes about an hour, and does nothing once the guest is up to date.
 
 ## Linux desktop test VM
 
@@ -243,7 +238,7 @@ To rebuild it: create VM 113 with `qm` from Ubuntu's `server-cloudimg-amd64` ima
 
 | File | Runs | Does |
 |---|---|---|
-| `app-test.sh` | Host, sourced | `app_test_use win10\|win11\|win11-copy`, `app_test_lock` and `app_test_unlock` for `win11` and its copies, `app_test_effects` (window effects on `win11`), `app_test_clock` (guest time zone and boot resync), `app_test_language` (the guest's display language as a set; see "Localized captures"), then `app_test_put`, `app_test_put_runtime` (the Windows App Runtime from the NuGet cache), `app_test_ps` (over SSH), `app_test_ui` (a script in the desktop session), `app_test_run` (one line in the desktop session), `app_test_get`, `app_test_screendump` (whole screen through the QEMU monitor, no session needed) and `app_test_clean` (undo the session and remove `C:\apptest`) |
+| `app-test.sh` | Host, sourced | `app_test_use win10\|win11`, `app_test_lock` and `app_test_unlock` (take and give up a temporary copy), `app_test_effects` (window effects on `win11`), `app_test_clock` (guest time zone and boot resync), `app_test_language` (the guest's display language as a set; see "Localized captures"), then `app_test_put`, `app_test_put_runtime` (the Windows App Runtime from the NuGet cache), `app_test_ps` (over SSH), `app_test_ui` (a script in the desktop session), `app_test_run` (one line in the desktop session), `app_test_get`, `app_test_screendump` (whole screen through the QEMU monitor, no session needed) and `app_test_clean` (undo the session and remove `C:\apptest`) |
 | `install-package.ps1` | Guest, desktop session (`app_test_run`) | Installs any Windows App Runtime packages in `C:\apptest\deps` (skipping, and not recording, any the guest already has at that version or higher, and the whole older release when the guest's runtime framework is newer), trusts the signer's public certificate taken from the package's own signature, then installs or updates the app; records everything it adds in `C:\apptest\installed.txt` |
 | `remove-packages.ps1` | Guest, desktop session | Removes what `installed.txt` records, newest first (a newer version only when the guest did not have that package family before, so the guest's own packages stay), and untrusts the certificate if the install trusted it; also after a failed install |
 | `screenshot-desktop.ps1` | Guest, desktop session | `-Mode Prepare` saves the desktop settings, then sets the screenshot desktop: the dark bloom wallpaper (`img19.jpg`), no desktop icons, no taskbar search box, Widgets or app notifications (Windows then refuses taskbar pin requests, since its pin prompt is a notification: turn them on around a pin step), Edge and Store unpinned, dark mode for Windows and apps, transparency on, and a 1920 x 1080 desktop for the session: 1920 x 1080 at 100% display scale, or 3840 x 2160 at 200% with `-Scale 200`. `-Mode Restore` puts it all back, including the display scale and the taskbar pins exactly as saved, so a pin a test added is removed (deleting only its shortcut leaves a dead button) |
@@ -256,17 +251,16 @@ To rebuild it: create VM 113 with `qm` from Ubuntu's `server-cloudimg-amd64` ima
 source vm/app-test/app-test.sh
 app_test_use win11
 app_test_lock
-vm/remote.sh up
+vm/remote.sh session-start win11
 app_test_wait 10
-app_test_effects                           # once per guest; restarts it the first time
+app_test_effects                           # checks the window effects, which the template has on
 for f in vm/app-test/*.ps1 drive.ps1 App-1.2.3.4-x64.msix; do app_test_put "$f"; done
 app_test_put_runtime
 app_test_run "& C:\apptest\install-package.ps1 -Msix C:\apptest\App-1.2.3.4-x64.msix"
 app_test_run "& C:\apptest\screenshot-desktop.ps1 -Mode Prepare"   # for store or marketing shots
 app_test_ui 'C:\apptest\drive.ps1'
 app_test_get 'out/*.png' ./shots/
-app_test_clean                             # restores the desktop, removes packages and C:\apptest
-vm/remote.sh down
+vm/remote.sh session-end win11             # deletes the copy, with everything above
 app_test_unlock
 ```
 
@@ -284,17 +278,17 @@ Both guests have Xbox Game Bar, and its overlay draws on the VMs' basic display 
 
 On a new guest or Windows version, run the steps once with shots only, then fill in the positions. The VMs can't show what needs hardware or a game: they have no audio endpoint, no USB devices such as headset receivers, and no full-screen game to draw the overlay over.
 
-For an app that needs a playback device, give the guest an emulated sound card for a throwaway session (see "Throwaway sessions"): `WINDOWS_VM_SESSION_ARGS="-audiodev none,id=snd0 -device ich9-intel-hda,id=hda0 -device hda-output,audiodev=snd0,bus=hda0.0" vm/remote.sh session-start win10`, and `vm/remote.sh session-end win10` afterwards removes it with everything else. Windows lists it as "Speakers (High Definition Audio Device)", a hardware device rather than a virtual one, and its sound goes nowhere. On `win11`, hold the build lock throughout.
+For an app that needs a playback device, give the guest an emulated sound card for a throwaway session (see "Throwaway sessions"): `WINDOWS_VM_SESSION_ARGS="-audiodev none,id=snd0 -device ich9-intel-hda,id=hda0 -device hda-output,audiodev=snd0,bus=hda0.0" vm/remote.sh session-start win10`, and `vm/remote.sh session-end win10` afterwards removes it with everything else. Windows lists it as "Speakers (High Definition Audio Device)", a hardware device rather than a virtual one, and its sound goes nowhere.
 
-Both guests sign in automatically, which `run-interactive.ps1` needs: SSH sessions run outside the desktop, so UI Automation, screenshots and theme changes made over SSH do not reach the screen. Install and remove packages in the desktop session too: over SSH, Windows 11 refuses Add-AppxPackage with 0x80070005 "Access is denied". A clean guest has no Windows App Runtime, and apps then fail with 0x80073CF3 "depends on a framework that could not be found"; `app_test_put_runtime` supplies it. Test VM screens are small (1280 x 800), so drive scripts fit the window to the work area (`Set-WindowFitted`) before clicking navigation items, and call `Set-WindowActive` before each shot, since an inactive window has a dimmed title bar and no Mica. On `win11`, the shared build VM, hold its build lock for the whole session (`app_test_lock`, then `app_test_unlock`), and afterwards run `app_test_clean` (also after a failed install), so builds never run against a half-configured guest. The lock outlives the shell that took it: it is held until `app_test_unlock`, from any shell, or until `APP_TEST_LOCK_MINUTES` (default 60) pass, and the lock note shows when it expires. `C:\apptest` belongs to one run at a time. The first `app_test_put` records the owner (`APP_TEST_OWNER`, by default the calling repository's folder name) in `C:\apptest\owner.txt`, and `app_test_put`, `app_test_put_runtime` or `app_test_run` from another owner is refused with the owner's name, so it never undoes another run's install. A folder left by an older run, with no owner record, is refused too, and its install record printed. Once that run is over, `app_test_clean` removes its packages and certificate and frees the folder; it also ends your own session. `win10` has no lock, so the owner record is all that keeps two runs apart there.
+Both guests sign in automatically, which `run-interactive.ps1` needs: SSH sessions run outside the desktop, so UI Automation, screenshots and theme changes made over SSH do not reach the screen. Install and remove packages in the desktop session too: over SSH, Windows 11 refuses Add-AppxPackage with 0x80070005 "Access is denied". A clean guest has no Windows App Runtime, and apps then fail with 0x80073CF3 "depends on a framework that could not be found"; `app_test_put_runtime` supplies it. Test VM screens are small (1280 x 800), so drive scripts fit the window to the work area (`Set-WindowFitted`) before clicking navigation items, and call `Set-WindowActive` before each shot, since an inactive window has a dimmed title bar and no Mica. Results stay in the copy until they are copied back, so fetch them before `session-end`. The hold outlives the shell that took it: it lasts until `app_test_unlock`, from any shell of the run, or until `APP_TEST_LOCK_MINUTES` (default 180) pass. `C:\apptest` belongs to one run at a time. The first `app_test_put` records the owner (`APP_TEST_OWNER`, by default the calling repository's folder name) in `C:\apptest\owner.txt`, and `app_test_put`, `app_test_put_runtime` or `app_test_run` from another owner is refused with the owner's name, so it never undoes another run's install. A folder left by an older run, with no owner record, is refused too, and its install record printed. Once that run is over, `app_test_clean` removes its packages and certificate and frees the folder; it also ends your own session.
 
 Without a GPU, Windows 11 draws square window corners and no Mica, so screenshots from `win11` would not match a real PC. `app_test_effects` sets `HKLM\SOFTWARE\Microsoft\Windows\Dwm` `ForceEffectMode` to 2 and turns transparency effects on, then restarts the guest once; it does nothing when both are already set. That value is undocumented and comes from third-party guides (Winaero, The Windows Club), not Microsoft; delete it to undo. `screenshot-desktop.ps1` reports whether it is on. Widgets are turned off with the documented "Allow widgets" policy, because Windows 11 refuses scripted writes to the per-user `TaskbarDa` setting; File Explorer's taskbar pin has no unpin command a script can call, so it stays. Store screenshots are taken on `win11` only. After `screenshot-desktop.ps1 -Mode Prepare` (with `-Scale 200` for 200% captures, which winui-app-kit v2.10.0 and later crop in logical pixels), a drive script centres the app's window (`Set-WindowCentered $window 1100 700`, frame size in physical pixels, so `2200 1400` at 200%) and calls `Save-DesktopCapture 'name' $window`. That makes the window active and writes `C:\apptest\out\name.png`, the whole screen 1:1, and `name.json`, which records what the winui-app-kit render script needs to crop and check it: `screen` (the PNG's size), `scale` (display scale percent), `window` (the visible frame, without the shadow), `workArea`, `theme` (`apps` and `system`, `dark` or `light`), `wallpaper` (file name), `effects`, `os` and `capturedUtc`. Sizes are physical pixels: at 200%, `screen` is 3840 x 2160 and `scale` 200 (checked against the QEMU screendump and the window's visible edge, November 25, 2026). The helpers run per-monitor DPI aware, so their coordinates stay physical after a scale change in the same sign-in. Write UI scripts in ASCII, or save them as UTF-8 with a byte order mark: the guests' Windows PowerShell 5.1 reads UTF-8 without one as ANSI and mangles labels such as "é". Find elements by automation ID rather than by their text, which changes with the language (see "Localized captures"). Narrator and other assistive technology cannot be judged this way; check them by hand.
 
 ### Localized captures
 
-Store screenshots show Windows, the app and its sample data in each listing language (winui-app-kit v2.10.0's `{locale}` manifest entries). `win11` has the language packs for every listing language: en-US, de-DE, es-ES, fr-FR, ja-JP, pt-BR and zh-CN (en-CA and fr-CA reuse en-US and fr-FR). Its base disk stays in en-US.
+Store screenshots show Windows, the app and its sample data in each listing language (winui-app-kit v2.10.0's `{locale}` manifest entries). `win11` has the language packs for every listing language: en-US, de-DE, es-ES, fr-FR, ja-JP, pt-BR and zh-CN (en-CA and fr-CA reuse en-US and fr-FR). The template stays in en-US.
 
-`vm/app-test/capture-locales.sh` captures an app in all of them in one throwaway session: it starts the session with the 3840 x 2160 display and sound card, copies the shared guest scripts in, pins the clock for the whole session (`pin-clock.ps1`, D-125), prepares the 200% screenshot desktop and runs the app's setup hook once. Then, for each language, it switches the display language (`app_test_language`, repeated until Windows lists only that language), restarts the guest, waits until the desktop reports that language (`desktop-ready.ps1`: File Explorer and the taskbar's notification area up, which SSH answering does not prove), prepares the desktop again and runs the app's capture hook. A language that fails is reported, with a full-screen grab of where it stopped (`screen-failed.png` in its output folder), and the loop goes on; rerun just those with the same `--date`. An optional `--teardown` hook runs at the end, even after a failure, to stop whatever the setup hook started on this machine (ImmichDrive's fake server, for example). `--time` sets the pinned clock (default 10:30); pick a date after the session's start, since certificates issued during the session must already be valid at the pinned time. The session always ends with a rollback, so the base disk never leaves en-US. Each app keeps its hooks beside its capture script; the driver's header describes them. The capture hook runs in a fresh bash with `set -Eeuo pipefail`, so any failing command fails that language. Tray Control for WSL's (`store-assets/capture/session-setup.sh` and `capture-locale.sh`) are an example.
+`vm/app-test/capture-locales.sh` captures an app in all of them in one throwaway session: it starts the session with the 3840 x 2160 display and sound card, copies the shared guest scripts in, pins the clock for the whole session (`pin-clock.ps1`, D-125), prepares the 200% screenshot desktop and runs the app's setup hook once. Then, for each language, it switches the display language (`app_test_language`, repeated until Windows lists only that language), restarts the guest, waits until the desktop reports that language (`desktop-ready.ps1`: File Explorer and the taskbar's notification area up, which SSH answering does not prove), prepares the desktop again and runs the app's capture hook. A language that fails is reported, with a full-screen grab of where it stopped (`screen-failed.png` in its output folder), and the loop goes on; rerun just those with the same `--date`. An optional `--teardown` hook runs at the end, even after a failure, to stop whatever the setup hook started on this machine (ImmichDrive's fake server, for example). `--time` sets the pinned clock (default 10:30); pick a date after the session's start, since certificates issued during the session must already be valid at the pinned time. The copy is always deleted at the end, so the template never leaves en-US. Each app keeps its hooks beside its capture script; the driver's header describes them. The capture hook runs in a fresh bash with `set -Eeuo pipefail`, so any failing command fails that language. Tray Control for WSL's (`store-assets/capture/session-setup.sh` and `capture-locale.sh`) are an example.
 
 ```bash
 source vm/app-test/app-test.sh && app_test_use win11
@@ -306,7 +300,7 @@ APP_TEST_LOCK_MINUTES=90 app_test_lock
 app_test_unlock
 ```
 
-Before it, each language had its own session: switch the base disk, cold-cycle, start a session, redo the app's setup, capture, then switch the base disk back to en-US at the end, about 11 minutes a language on Proxmox and 25 on the old home-server VM. `app_test_language` with no argument prints the current settings. The system locale, the welcome screen and the time zone (Toronto) stay as they are.
+`app_test_language` with no argument prints the current settings. The system locale, the welcome screen and the time zone (Toronto) stay as they are.
 
 Drive scripts must not depend on the display language. Find elements by automation ID (`Find-ById`; give an element `AutomationProperties.AutomationId` in the app when it has none), choose menu items by command ID or position (`Invoke-MenuItem -Id`, `-Position`) and combo box options by position (`Select-ComboOption -Index`), and find File Explorer by `Get-ExplorerWindows`, never by window title. `Find-ByName` and text matches remain for elements that have no ID, with the name for the language being captured. `Find-TrayIcon` matches the app's own tooltip prefix, its product name, which is not translated. `screenshot-desktop.ps1` and `run-interactive.ps1` work in every language.
 
